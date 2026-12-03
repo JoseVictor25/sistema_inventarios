@@ -85,6 +85,16 @@ def validar_datos_instalados(ruta=None):
     return destino
 
 
+def validar_datos_portables(ruta, *, raiz_aplicacion=None, crear=False):
+    """Valida la ubicación explícita del perfil portable Windows.
+
+    La implementación nativa por handle se usa después de esta comprobación;
+    esta función nunca redirige ni deduce una ubicación dentro de ProgramData.
+    """
+    from .portable import validar_ruta_portable
+    return validar_ruta_portable(ruta, raiz_aplicacion=raiz_aplicacion, crear=crear)
+
+
 def resolver_rutas(directorio_datos):
     """Estructura canónica de archivos persistentes en el directorio de datos."""
     directorio = Path(directorio_datos)

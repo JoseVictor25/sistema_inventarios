@@ -25,7 +25,7 @@ def preparar_entorno(temporal):
         "DEBUG": "False", "ALLOWED_HOSTS": "127.0.0.1,localhost,testserver",
         "NOMBRE_NEGOCIO": "Pruebas temporales de catálogo", "PYTHONIOENCODING": "utf-8",
         "DJANGO_SETTINGS_MODULE": "settings_fase3",
-        "PYTHONPATH": os.pathsep.join([str(temporal), str(RAIZ / "backend")]),
+        "PYTHONPATH": os.pathsep.join([str(temporal), str(RAIZ / "backend"), str(RAIZ)]),
     })
     # Solo un módulo generado dentro del directorio temporal de esta ejecución.
     (temporal / "settings_fase3.py").write_text(

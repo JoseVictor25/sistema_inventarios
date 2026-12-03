@@ -1,27 +1,5 @@
-; T1-A: artefacto candidato, bloqueado para instalación y preparación de datos.
-; InitializeSetup falla cerrado antes de cualquier instalación. El código heredado
-; de instalación y ACL no es una ruta válida hasta completar T1-B y revisar release.
-; No habilitar macros de VM ni invocar ISCC directamente para distribuir.
-; ARQUITECTURA HISTÓRICA DE PERMISOS ACL (no habilitada en T1-A):
-; ─────────────────────────────────────────────────────────
-; El instalador se ejecuta elevado (Admin) con una cuenta que puede ser distinta
-; del operador del negocio. Por este motivo el instalador NUNCA aplica ACLs de
-; ProgramData: no conoce ni puede asumir el SID del operador final.
-;
-; Flujo de permisos NTFS aprobado:
-;   1. Inno Setup crea {commonappdata}\SistemaInventarios\ con uninsneveruninstall.
-;      La carpeta hereda los permisos del directorio padre (ProgramData).
-;   2. Si se proporciona /OPERATOR_SID, Setup aplica ACLs al SID indicado antes
-;      del primer arranque. La aplicación NO aplica ACLs automáticamente.
-;   3. El primer proceso que inicializa registra su SID; los siguientes validan
-;      ese registro (validar_operador).
-;   4. Cambio de operador: solo mediante migrar_operador() con autorización Admin.
-;
-; El parámetro /OPERATOR_SID se pasa a Setup durante la instalación para aplicar
-; ACL al SID conocido antes de instalar (caso kiosco/empresa).
-; Sin ese parámetro, la carpeta conserva ACL heredadas de ProgramData; el primer
-; arranque puede rechazarlas y cualquier usuario con acceso heredado podría leer .env.
-;
+; La preparación T1-B se delega al helper firmado/fijado. Producción solo puede
+; compilarse tras T1-A; la variante VM es inequívocamente no distribuible.
 #define ProductName "Sistema de Inventarios"
 #define ProductVersion "0.10.0"
 #ifndef VerifiedFiles
@@ -29,6 +7,11 @@
 #endif
 #ifndef BuildOutput
   #error Falta directorio temporal de salida
+#endif
+#ifndef AUTORIZACION_PRODUCCION
+  #ifndef SOLO_PRUEBAS_VM
+    #define PRODUCCION_BLOQUEADA
+  #endif
 #endif
 
 [Setup]
@@ -69,17 +52,21 @@ WindowsVersionNotSupported=Este sistema requiere Windows 11 de 64 bits (compilac
 [Tasks]
 Name: "desktopicon"; Description: "Crear acceso directo en el escritorio"; Flags: unchecked
 
-[Dirs]
-; La carpeta persistente se prepara si es necesario, pero NUNCA se elimina al desinstalar.
-Name: "{commonappdata}\SistemaInventarios"; Flags: uninsneveruninstall
-
 [Files]
 ; Lista explícita de la copia temporal inspeccionada, nunca comodines del repositorio.
 #include VerifiedFiles
+; El helper se incrusta además como dontcopy para poder autenticar/preparar antes
+; de copiar archivos a {app}. El source es el mismo archivo fijado y hasheado.
+Source: "{#PreparationHelper}"; DestDir: "{tmp}"; DestName: "{#PreparationHelperName}"; Flags: dontcopy noencryption
+Source: "{#PreparationHelperBuild}"; DestDir: "{tmp}"; DestName: "{#PreparationHelperBuildName}"; Flags: dontcopy noencryption
+#ifdef AUTORIZACION_PRODUCCION
+Source: "{#PreparationReleaseManifest}"; DestDir: "{tmp}"; Flags: dontcopy noencryption
+Source: "{#PreparationReleaseAuthorization}"; DestDir: "{tmp}"; Flags: dontcopy noencryption
+#endif
 
 [Icons]
-Name: "{group}\{#ProductName}"; Filename: "{app}\SistemaInventarios.exe"; WorkingDir: "{app}"; Parameters: "--operador-sid={param:OPERATOR_SID|}"
-Name: "{commondesktop}\{#ProductName}"; Filename: "{app}\SistemaInventarios.exe"; WorkingDir: "{app}"; Tasks: desktopicon; Parameters: "--operador-sid={param:OPERATOR_SID|}"
+Name: "{group}\{#ProductName}"; Filename: "{app}\SistemaInventarios.exe"; WorkingDir: "{app}"
+Name: "{commondesktop}\{#ProductName}"; Filename: "{app}\SistemaInventarios.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 
 ; POLÍTICA DE SEGURIDAD Y DESINSTALACIÓN:
 ; - Sin [Run]: la aplicación nunca debe ejecutarse con la cuenta administrativa del instalador.
@@ -89,6 +76,9 @@ Name: "{commondesktop}\{#ProductName}"; Filename: "{app}\SistemaInventarios.exe"
 ; - SQLite, .env, respaldos y logs sobreviven permanentemente a la desinstalación.
 
 [Code]
+function GetCurrentProcessId(): LongWord;
+  external 'GetCurrentProcessId@kernel32.dll stdcall';
+
 function WebView2EquipoDisponible(): Boolean;
 var
   Version: String;
@@ -125,169 +115,174 @@ begin
   end;
 end;
 
-function ObtenerParametroOperador(): String;
-begin
-  Result := ExpandConstant('{param:OPERATOR_SID|}');
-  if Result <> '' then
-    Log('Parámetro de operador especificado: ' + Result);
-end;
-
-function ValidarFormatoSid(Sid: String): Boolean;
-begin
-  { El SID de Windows debe comenzar por S-1-5- y tener al menos 9 caracteres }
-  Result := (Length(Sid) >= 9) and (Pos('S-1-5-', Sid) = 1);
-end;
-
-function AplicarAclDirectorioDatos(DataDir, OperadorSid: String): Boolean;
+function EsHexChallenge(const Value: String): Boolean;
 var
-  IcaclsExe, Params: String;
+  I: Integer;
+begin
+  Result := Length(Value) = 64;
+  if not Result then Exit;
+  for I := 1 to Length(Value) do
+    if Pos(Lowercase(Value[I]), '0123456789abcdef') = 0 then
+    begin
+      Result := False;
+      Exit;
+    end;
+end;
+
+function EsDecimal(const Value: String): Boolean;
+var
+  I: Integer;
+begin
+  Result := (Value <> '') and (Length(Value) <= 20);
+  if not Result then Exit;
+  for I := 1 to Length(Value) do
+    if Pos(Value[I], '0123456789') = 0 then
+    begin
+      Result := False;
+      Exit;
+    end;
+end;
+
+function SiguienteCampo(var Text: String): String;
+var
+  P: Integer;
+begin
+  P := Pos('|', Text);
+  if P = 0 then
+  begin
+    Result := Text;
+    Text := '';
+  end
+  else
+  begin
+    Result := Copy(Text, 1, P - 1);
+    Delete(Text, 1, P);
+  end;
+end;
+
+function PrepararDatosT1B(): Boolean;
+var
+  HelperPath, ChallengeOutput, Nonce, Deadline, SetupPID, Remaining: String;
+  Output: TExecOutput;
+  ContractOutput: TExecOutput;
   ResultCode: Integer;
-  OperadorFile: String;
+  Started: Boolean;
 begin
   Result := False;
-  IcaclsExe := ExpandConstant('{sys}\icacls.exe');
-
-  if not FileExists(IcaclsExe) then
-  begin
-    SuppressibleMsgBox('Error crítico: no se encontró icacls.exe en ' + IcaclsExe, mbCriticalError, MB_OK, IDOK);
+  HelperPath := ExpandConstant('{tmp}\{#PreparationHelperName}');
+  try
+    ExtractTemporaryFile('{#PreparationHelperName}');
+    ExtractTemporaryFile('{#PreparationHelperBuildName}');
+#ifdef AUTORIZACION_PRODUCCION
+    ExtractTemporaryFile('release-manifest.json');
+    ExtractTemporaryFile('release-authorization.json');
+#endif
+  except
+    Log('T1-B: no se pudo extraer el helper/metadato fijado en el instalador.');
     Exit;
   end;
 
-  { 1. Crear la carpeta si no existe }
-  if not DirExists(DataDir) then
-  begin
-    if not ForceDirectories(DataDir) then
+  { Hash fijado por el compilador desde el payload inspeccionado. }
+  try
+    if Lowercase(GetSHA256OfFile(HelperPath)) <> Lowercase('{#PreparationHelperSHA256}') then
     begin
-      SuppressibleMsgBox('Error crítico: no se pudo crear el directorio de datos persistentes: ' + DataDir,
-        mbCriticalError, MB_OK, IDOK);
+      Log('T1-B: el hash del helper extraido no coincide con el payload compilado.');
       Exit;
     end;
-  end
-  else
-  begin
-    { 2. Protección de carpeta preexistente: no alterar silenciosamente }
-    OperadorFile := DataDir + '\operador.json';
-    if FileExists(OperadorFile) then
-    begin
-      Log('Carpeta preexistente detectada con datos registrados en ' + OperadorFile);
-      { Si ya tiene operador y no coincide, se deniega la alteración }
-    end;
+  except
+    Log('T1-B: no se pudo verificar el hash del helper antes de ejecutarlo.');
+    Exit;
   end;
 
-  { 3. Construir comando icacls estricto con herencia (OI)(CI)F }
-  Params := '"' + DataDir + '"' +
-            ' /inheritance:r' +
-            ' /grant:r "*S-1-5-18:(OI)(CI)F"' +
-            ' /grant:r "*S-1-5-32-544:(OI)(CI)F"' +
-            ' /grant:r "*' + OperadorSid + ':(OI)(CI)F"' +
-            ' /remove:g "*S-1-5-32-545"' +
-            ' /remove:g "*S-1-5-11"' +
-            ' /remove:g "*S-1-1-0"';
-
-  Log('Ejecutando preparación de ACL: ' + IcaclsExe + ' ' + Params);
-
-  if Exec(IcaclsExe, Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
-  begin
-    if ResultCode = 0 then
-    begin
-      Log('ACLs preparadas exitosamente en ' + DataDir + ' para el operador ' + OperadorSid);
-      Result := True;
-    end
-    else
-    begin
-      Log(Format('Error al aplicar ACLs. Código de salida de icacls: %d', [ResultCode]));
-      SuppressibleMsgBox(
-        Format('Fallo de seguridad: no se pudieron aplicar los permisos NTFS en %s (código %d).' + #13#10 +
-               'La instalación se cancelará para proteger la integridad del sistema.', [DataDir, ResultCode]),
-        mbCriticalError, MB_OK, IDOK);
-      Result := False;
-    end;
-  end
-  else
-  begin
-    Log('Fallo al invocar icacls.exe');
-    SuppressibleMsgBox('Error del sistema: no se pudo ejecutar el proceso de configuración de permisos.',
-      mbCriticalError, MB_OK, IDOK);
-    Result := False;
+  try
+    Started := ExecAndCaptureOutput(HelperPath, '--version', ExpandConstant('{tmp}'),
+      SW_HIDE, ewWaitUntilTerminated, ResultCode, ContractOutput);
+  except
+    Log('T1-B: no se pudo consultar la version del contrato del helper.');
+    Exit;
   end;
-end;
-
-procedure CurStepChanged(CurStep: TSetupStep);
-var
-  DataDir, SidOperador: String;
-begin
-  if CurStep = ssPostInstall then
+  if (not Started) or (ResultCode <> 0) or ContractOutput.Error or
+     (GetArrayLength(ContractOutput.StdOut) <> 1) or
+     (ContractOutput.StdOut[0] <> 'T1B-IPC-1') or
+     (GetArrayLength(ContractOutput.StdErr) <> 0) then
   begin
-    DataDir := ExpandConstant('{commonappdata}\SistemaInventarios');
-    SidOperador := ObtenerParametroOperador();
-
-    if SidOperador <> '' then
-    begin
-      if not ValidarFormatoSid(SidOperador) then
-      begin
-        SuppressibleMsgBox(
-          'El SID de operador proporcionado en /OPERATOR_SID no tiene un formato válido (debe iniciar con S-1-5-).' + #13#10 +
-          'La instalación no puede continuar de forma segura.',
-          mbCriticalError, MB_OK, IDOK);
-        Abort();
-      end;
-
-      if not AplicarAclDirectorioDatos(DataDir, SidOperador) then
-      begin
-        Abort();
-      end;
-    end
-    else
-    begin
-      Log('No se especificó /OPERATOR_SID. La carpeta hereda ACL de ProgramData; el primer arranque puede rechazarlas.');
-    end;
+    Log('T1-B: contrato del helper ausente o incompatible.');
+    Exit;
   end;
+
+  SetupPID := IntToStr(GetCurrentProcessId);
+  try
+    Started := ExecAndCaptureOutput(HelperPath,
+      '--crear-desafio --setup-pid=' + SetupPID, ExpandConstant('{tmp}'),
+      SW_HIDE, ewWaitUntilTerminated, ResultCode, Output);
+  except
+    Log('T1-B: fallo al crear el desafio criptografico.');
+    Exit;
+  end;
+  if (not Started) or (ResultCode <> 0) or Output.Error or
+     (GetArrayLength(Output.StdOut) <> 1) or (GetArrayLength(Output.StdErr) <> 0) then
+  begin
+    Log('T1-B: el helper no emitio un desafio valido.');
+    Exit;
+  end;
+  ChallengeOutput := Output.StdOut[0];
+  if Copy(ChallengeOutput, 1, 6) <> 'T1B1|' then
+  begin
+    Log('T1-B: esquema de desafio desconocido.');
+    Exit;
+  end;
+  Delete(ChallengeOutput, 1, 6);
+  Nonce := SiguienteCampo(ChallengeOutput);
+  Deadline := SiguienteCampo(ChallengeOutput);
+  Remaining := SiguienteCampo(ChallengeOutput);
+  if (not EsHexChallenge(Nonce)) or (not EsDecimal(Deadline)) or
+     (Remaining <> SetupPID) or (ChallengeOutput <> '') then
+  begin
+    Log('T1-B: campos del desafio no corresponden a esta ejecucion de Setup.');
+    Exit;
+  end;
+
+  { Servidor elevado con timeout; el cliente se lanza con las credenciales pre-UAC. }
+  if not Exec(HelperPath,
+      '--preparar-datos --nonce=' + Nonce + ' --deadline-ms=' + Deadline +
+      ' --setup-pid=' + SetupPID, ExpandConstant('{tmp}'), SW_HIDE, ewNoWait, ResultCode) then
+  begin
+    Log('T1-B: no se pudo iniciar el servidor elevado del helper.');
+    Exit;
+  end;
+  try
+    Started := ExecAsOriginalUser(HelperPath,
+      '--cliente --nonce=' + Nonce + ' --deadline-ms=' + Deadline +
+      ' --setup-pid=' + SetupPID, ExpandConstant('{tmp}'), SW_HIDE,
+      ewWaitUntilTerminated, ResultCode);
+  except
+    Log('T1-B: Inno Setup no pudo recuperar el usuario previo a UAC. Reinicie Setup desde la sesion estandar, sin "Ejecutar como administrador".');
+    Exit;
+  end;
+  if (not Started) or (ResultCode <> 0) then
+  begin
+    Log(Format('T1-B: identidad/preparacion no verificada (codigo %d). Reinicie Setup desde la sesion estandar antes de UAC.', [ResultCode]));
+    Exit;
+  end;
+  Result := True;
 end;
 
 function InitializeSetup(): Boolean;
-var
-  Msg: String;
-  SidOperador: String;
 begin
+#ifdef AUTORIZACION_PRODUCCION
+  Result := PrepararDatosT1B();
+  if not Result then
+    SuppressibleMsgBox('Instalacion abortada: no se autentico al operador o no se verifico la preparacion T1-B. Inicie Setup desde la sesion estandar antes de completar UAC.', mbError, MB_OK, IDOK);
+#else
+#ifdef SOLO_PRUEBAS_VM
+  Result := PrepararDatosT1B();
+  if not Result then
+    SuppressibleMsgBox('Instalacion de laboratorio abortada: no se autentico al operador o no se verifico T1-B. Inicie Setup desde una sesion estandar antes de UAC.', mbError, MB_OK, IDOK);
+#else
   SuppressibleMsgBox(
-    'InstalaciÃ³n bloqueada: este artefacto requiere autorizaciÃ³n de release y validaciÃ³n T1-B del propietario BA.',
+    'Instalacion bloqueada: compilacion sin autorizacion de produccion ni variante de laboratorio.',
     mbError, MB_OK, IDOK);
   Result := False;
-  Exit;
-
-  if WebView2EquipoDisponible() then
-    Log('WebView2 registrado por equipo detectado.')
-  else
-    Log('WebView2 por equipo no detectado en registro HKLM.');
-
-  if DetectarInstalacionPrevia() then
-    Log('Instalación previa detectada en la ruta de destino.')
-  else
-    Log('No se detectó instalación previa.');
-
-  ObtenerParametroOperador();
-
-  Msg := 'Instalador preliminar B3 persistente.' + #13#10#13#10 +
-         'Instalación BLOQUEADA para uso real:' + #13#10 +
-         '- Las pruebas de despliegue en máquina limpia corresponden a la Fase 10 Bloque B4.' + #13#10 +
-         '- Falta la firma digital definitiva del ejecutable.' + #13#10 +
-         '- No se alterará ningún archivo ni directorio del sistema.';
-
-#ifdef SOLO_PRUEBAS_VM
-  SidOperador := ObtenerParametroOperador();
-  if not ValidarFormatoSid(SidOperador) then
-  begin
-    SuppressibleMsgBox('La variante SOLO PRUEBAS VM requiere /OPERATOR_SID=<SID válido del operador>.',
-      mbError, MB_OK, IDOK);
-    Result := False;
-    Exit;
-  end;
-  SuppressibleMsgBox('SOLO PRUEBAS VM - NO ENTREGAR AL CLIENTE' + #13#10 +
-    'Este instalador permite pruebas manuales únicamente en una máquina virtual limpia con Windows 11. No usar en equipos reales ni entregar a clientes.',
-    mbInformation, MB_OK, IDOK);
-  Result := True;
-#else
-  SuppressibleMsgBox(Msg, mbError, MB_OK, IDOK);
-  Result := False;
+#endif
 #endif
 end;

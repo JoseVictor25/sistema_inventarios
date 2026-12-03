@@ -38,8 +38,38 @@ def bloqueo_instancia(directorio_datos: Path):
     Levanta:
         OSError: si ya existe una instancia activa (lock retenido).
     """
-    from .release_gate import require_installed_path_if_production
-    require_installed_path_if_production(directorio_datos)
+    from . import acceso_seguro
+    if not acceso_seguro.modo_portable_activo():
+        from .release_gate import require_installed_path_if_production
+        require_installed_path_if_production(directorio_datos)
+    else:
+        with acceso_seguro.fijar_directorio(directorio_datos) as pin:
+            manejador = pin.abrir_escritura(
+                NOMBRE_LOCK, crear=True, renombrable=False, lectura=True)
+            tomado = False
+            try:
+                manejador.seek(0, os.SEEK_END)
+                if manejador.tell() == 0:
+                    manejador.write(b'\0')
+                    manejador.flush()
+                manejador.seek(0)
+                import msvcrt
+                try:
+                    msvcrt.locking(manejador.fileno(), msvcrt.LK_NBLCK, 1)
+                    tomado = True
+                except OSError:
+                    raise BloqueoInstanciaActiva(
+                        'Ya existe una instancia portable activa; ciérrala antes de continuar.') from None
+                yield manejador
+            finally:
+                if tomado:
+                    manejador.seek(0)
+                    try:
+                        msvcrt.locking(manejador.fileno(), msvcrt.LK_UNLCK, 1)
+                    except OSError:
+                        pass
+                manejador.close()
+        return
     archivo = ruta_lock(directorio_datos)
     if archivo.is_symlink():
         raise OSError('El archivo de control de instancia no es seguro (enlace simbólico).')

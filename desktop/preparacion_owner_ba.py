@@ -36,7 +36,6 @@ ERROR_NO_TOKEN = 1008
 ERROR_INSUFFICIENT_BUFFER = 122
 ERROR_NOT_ALL_ASSIGNED = 1300
 ERROR_ALREADY_EXISTS = 183
-PROGRAMDATA_PARENT_VALIDATION_ID = None
 
 READ_CONTROL = 0x00020000
 WRITE_OWNER = 0x00080000
@@ -153,6 +152,43 @@ class IO_STATUS_BLOCK(ctypes.Structure):
 
 class FILE_DISPOSITION_INFO(ctypes.Structure):
     _fields_ = [("DeleteFile", ctypes.c_ubyte)]
+
+
+class GUID(ctypes.Structure):
+    _fields_ = [("Data1", ctypes.c_uint32), ("Data2", ctypes.c_uint16),
+                ("Data3", ctypes.c_uint16), ("Data4", ctypes.c_ubyte * 8)]
+
+
+FOLDERID_PROGRAM_DATA = GUID(
+    0x62AB5D82, 0xFDC1, 0x4DC3,
+    (ctypes.c_ubyte * 8)(0xA9, 0xDD, 0x07, 0x0D, 0x1D, 0x49, 0x5D, 0x97))
+
+
+def system_program_data_directory():
+    """Resolve the machine-wide ProgramData known folder through Windows API."""
+    if os.name != "nt":
+        raise PreparacionOwnerError("ProgramData nativo solo esta disponible en Windows.")
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    ole32 = ctypes.WinDLL("ole32")
+    shell32.SHGetKnownFolderPath.argtypes = [ctypes.POINTER(GUID), wintypes.DWORD,
+                                             ctypes.c_void_p,
+                                             ctypes.POINTER(wintypes.LPWSTR)]
+    shell32.SHGetKnownFolderPath.restype = ctypes.c_long
+    ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+    ole32.CoTaskMemFree.restype = None
+    result = wintypes.LPWSTR()
+    hr = shell32.SHGetKnownFolderPath(ctypes.byref(FOLDERID_PROGRAM_DATA), 0, None,
+                                      ctypes.byref(result))
+    if hr != 0 or not result.value:
+        raise PreparacionOwnerError(
+            f"SHGetKnownFolderPath(ProgramData) fallo (HRESULT 0x{hr & 0xffffffff:08x}).")
+    try:
+        root = Path(result.value)
+    finally:
+        ole32.CoTaskMemFree(ctypes.cast(result, ctypes.c_void_p))
+    if not root.is_absolute() or str(root).startswith("\\\\"):
+        raise PreparacionOwnerError("Windows resolvio ProgramData a una ruta no local/absoluta.")
+    return root / "SistemaInventarios"
 
 
 class Win32SecurityApi:
@@ -802,12 +838,11 @@ def _restore_privilege_scope(api, token, *, force=False):
 
 
 def _validate_scope(path, *, n1_temp_root=None):
-    from .rutas import PROGRAM_DATA_DIR
     target = Path(path)
     if not target.is_absolute() or str(target).startswith("\\\\"):
         raise PreparacionOwnerError("La ruta debe ser local y absoluta.")
     if getattr(sys, "frozen", False):
-        expected = Path(PROGRAM_DATA_DIR)
+        expected = system_program_data_directory()
         if os.path.normcase(os.path.abspath(os.path.normpath(str(target)))) != os.path.normcase(
                 os.path.abspath(os.path.normpath(str(expected)))):
             raise PreparacionOwnerError("El ejecutable congelado solo admite ProgramData\\SistemaInventarios.")
@@ -828,7 +863,8 @@ def _validate_scope(path, *, n1_temp_root=None):
     return target
 
 
-def _prepare_directory_b(path, sid_operator, *, api=None, n1_temp_root=None):
+def _prepare_directory_b(path, sid_operator, *, api=None, n1_temp_root=None,
+                         laboratorio=False, release_preverified=False):
     """Núcleo común privado. En source solo admite TEMP; frozen, solo ruta fija.
 
     Fija el padre desde la raíz del volumen y crea/abre el hijo de forma
@@ -837,13 +873,16 @@ def _prepare_directory_b(path, sid_operator, *, api=None, n1_temp_root=None):
     adopta ni se le aplica la DACL de creación.
     """
     target = _validate_scope(path, n1_temp_root=n1_temp_root)
-    if getattr(sys, "frozen", False):
+    if getattr(sys, "frozen", False) and not laboratorio and not release_preverified:
         from . import release_gate
         if (release_gate.OWNER_BA_VALIDATION_ID is None
-                or PROGRAMDATA_PARENT_VALIDATION_ID is None):
+                or release_gate.PROGRAMDATA_PARENT_VALIDATION_ID is None):
             raise PreparacionOwnerError(
                 "Preparación productiva bloqueada: falta validación T1-B o del padre ProgramData.")
         release_gate.require_frozen_production(Path(sys.executable).resolve().parent)
+    elif (laboratorio or release_preverified) and not getattr(sys, "frozen", False):
+        raise PreparacionOwnerError(
+            "El modo de validacion ProgramData solo esta disponible en el helper congelado de laboratorio.")
     api = api or Win32SecurityApi()
     with api.effective_token() as token:
         api.owner_assignment_available(token)
@@ -899,7 +938,28 @@ def prepare_installed_data_directory(sid_operator):
     from . import release_gate
     if (not getattr(sys, "frozen", False)
             or release_gate.OWNER_BA_VALIDATION_ID is None
-            or PROGRAMDATA_PARENT_VALIDATION_ID is None):
+            or release_gate.PROGRAMDATA_PARENT_VALIDATION_ID is None):
         raise PreparacionOwnerError("Preparación productiva bloqueada hasta aprobar T1-B.")
-    from .rutas import PROGRAM_DATA_DIR
-    return _prepare_directory_b(PROGRAM_DATA_DIR, sid_operator)
+    return _prepare_directory_b(system_program_data_directory(), sid_operator)
+
+
+def prepare_helper_data_directory(sid_operator):
+    """Preparacion preinstalacion tras verificar la autorizacion firmada del helper.
+
+    Setup solo extrae el helper y los metadatos firmados antes de copiar el
+    resto del payload. El verifier acotado valida la firma completa y el hash
+    exacto de este helper, por eso no usa el recorrido completo del payload.
+    """
+    from . import release_gate
+    if not getattr(sys, "frozen", False):
+        raise PreparacionOwnerError("La preparacion productiva requiere helper congelado.")
+    executable = Path(sys.executable).resolve()
+    if executable.name.casefold() != release_gate.PREPARATION_HELPER_NAME.casefold():
+        raise PreparacionOwnerError("El nombre del helper productivo no coincide con T1-A.")
+    try:
+        release_gate.verify_release_authorization_for_preparation(executable.parent, executable)
+    except Exception as exc:
+        raise PreparacionOwnerError(
+            "Preparacion productiva bloqueada: autorizacion/helper no verificable.") from exc
+    return _prepare_directory_b(system_program_data_directory(), sid_operator,
+                                release_preverified=True)

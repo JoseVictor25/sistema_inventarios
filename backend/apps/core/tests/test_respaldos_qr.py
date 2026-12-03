@@ -46,7 +46,10 @@ class RespaldoQRTests(SimpleTestCase):
         datos = r.crear_copia(self.origen, self.destino, 2, qr=self.raiz / 'ausente.png')
         self.assertFalse(datos['qr_incluido'])
         qr = self.imagen()
-        os.link(qr, self.raiz / 'enlace.png')
+        try:
+            os.link(qr, self.raiz / 'enlace.png')
+        except PermissionError:
+            self.skipTest('El entorno Windows bloquea os.link() con WinError 5.')
         with self.assertRaises(r.ErrorRespaldo):
             r.crear_copia(self.origen, self.destino, 2, qr=qr)
 

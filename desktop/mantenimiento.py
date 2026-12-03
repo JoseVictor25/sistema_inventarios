@@ -180,8 +180,9 @@ def ensayar_migraciones_en_copia(directorio_datos):
         # ni escritura en los archivos de la base original.
         copia_db = temp_path / 'db.sqlite3'
         copia_env = temp_path / '.env'
-        origen = sqlite3.connect(db_original.resolve().as_uri() + '?mode=ro', uri=True)
-        destino = sqlite3.connect(copia_db)
+        from apps.core.respaldos import _conexion_sqlite
+        origen = _conexion_sqlite(db_original.resolve().as_uri() + '?mode=ro', uri=True)
+        destino = _conexion_sqlite(copia_db)
         try:
             origen.backup(destino)
         finally:
@@ -191,7 +192,12 @@ def ensayar_migraciones_en_copia(directorio_datos):
 
         from dotenv import dotenv_values
         valores = dotenv_values(copia_env)
-        clave = valores.get('SECRET_KEY', 'clave_temporal_para_ensayo_aislado_de_migraciones')
+        from . import portable
+        if portable.modo_portable_activo():
+            from .portable import django_secret
+            clave = django_secret(portable.llave_base_datos())
+        else:
+            clave = valores.get('SECRET_KEY', 'clave_temporal_para_ensayo_aislado_de_migraciones')
 
         # Configurar Django apuntando a la copia
         os.environ.update(
@@ -234,7 +240,7 @@ def ensayar_migraciones_en_copia(directorio_datos):
         conexion_copia.close()
 
         # Comprobar integridad física y de claves foráneas de la copia migrada
-        con = sqlite3.connect(copia_db.resolve().as_uri() + '?mode=ro', uri=True)
+        con = _conexion_sqlite(copia_db.resolve().as_uri() + '?mode=ro', uri=True)
         try:
             check_ok = con.execute('PRAGMA integrity_check').fetchall() == [('ok',)]
             fk_ok = con.execute('PRAGMA foreign_key_check').fetchone() is None

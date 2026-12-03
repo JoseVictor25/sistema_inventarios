@@ -63,6 +63,14 @@ def env_lista(nombre, por_defecto=""):
     return [x.strip() for x in os.environ.get(nombre, por_defecto).split(",") if x.strip()]
 
 
+def _sqlcipher_error_types():
+    try:
+        import sqlcipher3
+        return (sqlite3.Error, sqlcipher3.Error)
+    except ImportError:
+        return (sqlite3.Error,)
+
+
 # --- Seguridad ---------------------------------------------------------------
 SECRET_KEY = env_str("SECRET_KEY")  # obligatoria: no hay valor por defecto
 DEBUG = env_bool("DEBUG", False)
@@ -72,7 +80,11 @@ ALLOWED_HOSTS = env_lista("ALLOWED_HOSTS", "localhost,127.0.0.1")
 DATA_DIR = Path(env_str("DATA_DIR", BASE_DIR / "datos"))
 _program_data = Path(os.environ.get("ProgramData", "C:/ProgramData")) / "SistemaInventarios"
 _installed_data = os.path.normcase(os.path.abspath(DATA_DIR)) == os.path.normcase(os.path.abspath(_program_data))
-if _installed_data or getattr(sys, "frozen", False):
+_academic_portable = False
+if getattr(sys, "frozen", False):
+    from desktop.paquete_academico import activo_para
+    _academic_portable = activo_para(Path(sys.executable).resolve().parent)
+if _installed_data or (getattr(sys, "frozen", False) and not _academic_portable):
     from desktop.release_gate import require_frozen_production
     require_frozen_production(Path(sys.executable).resolve().parent)
 DB_PATH = Path(env_str("DB_PATH", DATA_DIR / "db.sqlite3"))
@@ -86,8 +98,15 @@ if _test_db_resuelto == DB_PATH.resolve() or _test_db_resuelto.is_relative_to(_d
 BACKUP_DIR = Path(env_str("BACKUP_DIR", DATA_DIR / "respaldos"))
 BACKUP_DIR_EXTERNO = Path(os.environ["BACKUP_DIR_EXTERNO"]) if os.environ.get("BACKUP_DIR_EXTERNO", "").strip() else None
 LOG_DIR = Path(env_str("LOG_DIR", DATA_DIR / "logs"))
-for carpeta in (DATA_DIR, BACKUP_DIR, LOG_DIR):
-    carpeta.mkdir(parents=True, exist_ok=True)
+# FASE 2: los directorios DATA_DIR, BACKUP_DIR y LOG_DIR son creados por
+# desktop/inicializacion.py *después* de completar todas las validaciones de
+# seguridad (ruta, ACL, identidad del operador). Settings no debe crearlos
+# porque en este punto no se ha verificado la seguridad del destino.
+# La creación automática solo queda activa en entorno de desarrollo puro
+# (no instalado y no congelado) para facilitar el trabajo local sin instalador.
+if not _installed_data and not getattr(sys, "frozen", False):
+    for carpeta in (DATA_DIR, BACKUP_DIR, LOG_DIR):
+        carpeta.mkdir(parents=True, exist_ok=True)
 
 # --- Reglas del negocio configurables ----------------------------------------
 NOMBRE_NEGOCIO = env_str("NOMBRE_NEGOCIO", "Mi tienda")
@@ -152,20 +171,27 @@ TEMPLATES = [
     },
 ]
 
+from desktop import portable as _portable_profile
+_portable_sqlcipher = _portable_profile.modo_portable_activo()
+_db_engine = "desktop.sqlcipher_backend" if _portable_sqlcipher else "django.db.backends.sqlite3"
+_db_options = {
+    # Esperar hasta 5 segundos antes de lanzar OperationalError por lock
+    # de base de datos ocupada.
+    "timeout": 5,
+    "transaction_mode": "IMMEDIATE",
+    "init_command": "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;",
+}
+if _portable_sqlcipher:
+    if DATA_DIR.resolve() != _portable_profile.directorio_portable():
+        raise RuntimeError("DATA_DIR no coincide con el perfil portable validado.")
+    _db_options["cipher_key"] = _portable_profile.llave_base_datos()
+
 DATABASES = {
     "default": {
-        "ENGINE": "django.db.backends.sqlite3",
+        "ENGINE": _db_engine,
         "NAME": DB_PATH,
         "TEST": {"NAME": TEST_DB_PATH},
-        "OPTIONS": {
-            # Esperar hasta 5 segundos antes de lanzar OperationalError por lock
-            # de base de datos ocupada. Necesario para que operaciones concurrentes
-            # (ej. cambios de precio simultáneos) sean serializadas correctamente
-            # en lugar de fallar instantáneamente con busy_timeout=0 (valor por defecto).
-            "timeout": 5,
-            "transaction_mode": "IMMEDIATE",
-            "init_command": "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;",
-        },
+        "OPTIONS": _db_options,
     }
 }
 
@@ -198,6 +224,15 @@ LOG_LEVEL = env_str("LOG_LEVEL", "INFO").strip().upper()
 if LOG_LEVEL not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
     raise RuntimeError(f"La variable LOG_LEVEL no es válida. Revisa {ENV_FILE}.")
 
+# En modo instalado/congelado el log se abre por handle y rota de forma
+# relativa al directorio fijado (T1). En desarrollo puro se conserva el
+# RotatingFileHandler estándar para no exigir el paquete desktop en ese modo.
+_HANDLER_ARCHIVO = (
+    "desktop.acceso_seguro.HandlerRotativoSeguro"
+    if (_installed_data or getattr(sys, "frozen", False) or _portable_sqlcipher)
+    else "logging.handlers.RotatingFileHandler"
+)
+
 LOGGING = {
     "version": 1,
     "disable_existing_loggers": False,
@@ -207,7 +242,7 @@ LOGGING = {
     "handlers": {
         "consola": {"class": "logging.StreamHandler", "formatter": "simple"},
         "archivo": {
-            "class": "logging.handlers.RotatingFileHandler",
+            "class": _HANDLER_ARCHIVO,
             "filename": LOG_DIR / "sistema.log",
             "maxBytes": 1_000_000,
             "backupCount": 4,  # archivo activo + cuatro históricos = cinco archivos
