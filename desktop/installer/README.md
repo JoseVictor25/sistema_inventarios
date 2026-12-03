@@ -1,89 +1,48 @@
-# Instalador B3 y preparacion de B4
+# Instalador y preparacion de entrega
 
-Nombre: **Sistema de Inventarios**, version **0.10.0**. AppId permanente:
-`{E3488284-3044-4D29-AB90-33D28FD02467}`.
+Producto: Sistema de Inventarios 0.10.0. Objetivo: Windows 11 x64, build 22000 o posterior. La preparacion de produccion permanece bloqueada; la variante de laboratorio solo es admisible en VM desechable autorizada.
 
-## Sistemas compatibles
+## Estado real
 
-El unico sistema operativo soportado es **Windows 11 x64 (compilacion 22000 o posterior)**.
-Windows 10, Windows 7, Windows 8/8.1 y Windows ARM64 no son compatibles ni se probaran.
-En Windows 10, Setup debe mostrar en espanol que el sistema requiere Windows 11.
+- `scripts/compilar_instalador.py --solo-pruebas-vm` prepara una copia aislada marcada `SOLO PRUEBAS VM - NO ENTREGAR AL CLIENTE`. Setup de laboratorio ejecuta el helper T1-B; solo puede probarse en una VM desechable autorizada y no se distribuye.
+- La variante estandar exige autorizacion Ed25519 valida antes y despues de preparar/copiar el payload. Actualmente falla por falta de clave publica confiable e identificadores de evidencia.
+- `desktop/preparador_datos.py` implementa un helper independiente con tres modos: emision de desafio por Setup, cliente estandar (`ExecAsOriginalUser`) y servidor elevado (`--preparar-datos`). El contrato es `T1B-IPC-1`; no acepta SID ni destino por argumentos.
+- El desafio es aleatorio de 256 bits, caduca a los 90 segundos, usa una named pipe de una instancia, solo local y de uso unico. El servidor coteja la cadena de procesos de Setup (directa o con el bootloader intermedio de PyInstaller onefile), la imagen del helper, sesion y token del cliente mediante `ImpersonateNamedPipeClient`; rechaza tokens elevados/administradores y revierte la suplantacion antes de preparar.
+- Setup extrae el helper y su metadata `dontcopy`, inicia el servidor elevado, espera a `ExecAsOriginalUser` y aborta ante cualquier codigo distinto de cero, contrato o respuesta no verificada. `ExecAsOriginalUser` usa las credenciales normalmente no elevadas del usuario que inicio Setup; no infiere su identidad desde variables de entorno. Si Setup se inicio desde un proceso ya elevado o con "Ejecutar como administrador", Inno no puede recuperar el contexto anterior y el cliente falla cerrado. Inicie Setup desde la sesion estandar; si Windows muestra UAC de consentimiento para esa misma cuenta, confirme normalmente.
+- Causa del fallo T1-B observado: el helper se construia como PyInstaller `--onefile`, cuyo proceso de aplicacion es hijo de un bootloader tambien iniciado por Setup. El desafio solo aceptaba un padre directo Setup, por lo que el helper abortaba antes de imprimirlo. La validacion ahora reconoce exclusivamente la cadena directa o la cadena Setup → bootloader de la misma imagen del helper → proceso de aplicacion, y valida sesion en ambos casos.
+- Limite transaccional pendiente: los rechazos de cliente y protocolo ocurren antes de llamar a la preparacion. Si el servidor ya preparo/verifico el directorio y despues falla la escritura/lectura de la respuesta IPC, Setup aborta pero el directorio preparado puede persistir. No se afirma la garantia mas amplia de "cualquier fallo implica cero cambios" hasta implementar y validar un commit/rollback ligado a handles.
+- El destino lo obtiene el helper mediante `SHGetKnownFolderPath(FOLDERID_ProgramData)` y fija `SistemaInventarios`; no se toma de argumentos ni de `ProgramData` del entorno. El metodo B existente crea/verifica por handles. Setup no tiene `[Dirs]`, `icacls`, `takeown` ni `[Run]`; la desinstalacion conserva ProgramData.
+- `scripts/compilar_preparador_datos.py` construye por separado modos production/laboratory y emite metadata con hash. El compilador requiere exactamente la variante esperada y verifica PE x64, contrato, modo y hash. La variante laboratorio se nombra `PreparadorDatos_LAB_NO_ENTREGAR.exe`; no satisface el gate de produccion.
+- La integracion y el codigo del helper estan implementados; ambos modos se compilaron con PyInstaller y se comprobaron con `--version`, pero **no se validaron en VM ni se compilo Inno Setup**. Pruebas locales del contrato no demuestran impersonacion, NTFS, Setup ni ACL reales. No afirmar funcionalidad nativa hasta cerrar B4.
+- El compilador rechaza rutas de herramientas `scripts`/`tests`, nombres `test_*`/`n1_*` y el arnes `prueba_nativa_t1b_vm.py`. La inspeccion requiere el helper PE x64 y metadata coherentes; los fixtures de test no son ejecutables.
+- No existe `[UninstallDelete]`, `[UninstallRun]` ni borrado de datos. La futura integracion debe conservar ProgramData en actualizacion y desinstalacion.
 
-## Estados del artefacto y bloqueo
+`InitializeSetup()` bloquea por defecto. Produccion solo ejecuta el protocolo si el compilador define `AUTORIZACION_PRODUCCION` despues de verificar la autorizacion firmada; hoy faltan clave publica, key_id y evidencias provisionadas. La variante `SOLO_PRUEBAS_VM` ejecuta el mismo protocolo con un helper etiquetado NO ENTREGABLE. No se compilo ISCC ni se ejecuto Setup en esta intervencion.
 
-- **Candidato:** onedir generado por `compilar_fase10.py`, con manifiesto sin firma.
-  No puede iniciar modo instalado ni preparar datos; no se compila a instalador.
-- **Autorizado:** payload inmutable cuyo manifiesto exacto tiene autorización Ed25519
-  válida, política compatible y evidencia T1-B aprobada. La clave de release y la
-  certificación T1-B aún no están provisionadas en este árbol.
-- **Distribuible:** payload autorizado aceptado por `compilar_instalador.py`; Setup
-  debe verificar el release aprobado. En el estado T1-A Setup sigue bloqueado.
+## Provision de clave y evidencias
 
-La ruta de candidato solo inspecciona o empaqueta en TEMP; no inicia EXE ni Setup.
-`--solo-pruebas-vm` está bloqueado. `InitializeSetup` retorna fallo antes de instalar.
-No se generan claves, firmas ficticias ni instaladores ejecutables en T1-A.
+El responsable del release debe:
 
-## Compilacion
+1. En una estacion de firma/custodia controlada, fuera del repositorio, del candidato y de la VM, generar una clave Ed25519 con OpenSSL aprobado: `openssl genpkey -algorithm ED25519 -out <RUTA_SEGURA>/release-ed25519-private.pem`. Exportar la publica: `openssl pkey -in <RUTA_SEGURA>/release-ed25519-private.pem -pubout -out <RUTA_SEGURA>/release-ed25519-public.pem`.
+2. Restringir acceso a la clave privada, cifrarla en reposo segun la politica organizacional y mantener una recuperacion controlada. No incluirla en logs, artefactos o repositorio; no pegar su contenido en terminales compartidas.
+3. Obtener la clave publica en formato raw de 32 bytes codificado en Base64 para fijarla en `release_gate.py` bajo cambio revisado. Con `cryptography`, leyendo solo el PEM publico: `python -c "import base64; from cryptography.hazmat.primitives import serialization; k=serialization.load_pem_public_key(open(r'<RUTA_SEGURA>/release-ed25519-public.pem','rb').read()); print(base64.b64encode(k.public_bytes(serialization.Encoding.Raw,serialization.PublicFormat.Raw)).decode())"`. Registrar un `key_id` estable en el mismo cambio aprobado; nunca usar una clave de prueba en produccion.
+4. Ejecutar T1-B en VM autorizada y revisar evidencia real de owner BA, DACL protegida exacta, herencia OI|CI, SYSTEM/BA Full Control y operador Modify. Emitir un `OWNER_BA_VALIDATION_ID` respaldado por esa evidencia y registrar su SHA-256.
+5. Validar por separado el directorio padre ProgramData y provisionar `PROGRAMDATA_PARENT_VALIDATION_ID` con evidencia real. El esquema de autorizacion v2 firma por separado ambos IDs y sus hashes de evidencia; los valores confiables siguen en `None` hasta la provision aprobada.
+6. Solo con todo provisionado, crear manifiesto del candidato inmutable y usar `scripts/autorizar_release.py` con la clave privada externa. Verificar que firma, manifiesto, EXE, version, plataforma, politica, T1-B, key ID y vigencia coincidan.
+7. Revisar por separado firma Authenticode, procedencia de ISCC y politica de rotacion/revocacion. Ed25519 del manifiesto no sustituye Authenticode.
 
-Generar un candidato onedir con `scripts/compilar_fase10.py`. No se ejecuta el EXE.
-La autorización se firma después sobre el manifiesto de hashes del candidato; el
-payload no se reconstruye. La clave privada permanece fuera del repositorio y del
-paquete. La firma se rechaza mientras falten clave pública fijada o validación T1-B.
+No generar claves ni autorizaciones de produccion en esta intervencion.
 
-```powershell
-.\venv\Scripts\python.exe scripts/compilar_instalador.py --paquete "RUTA\SistemaInventarios" --solo-verificar
-```
+Con los valores reales aprobados y fuera de una terminal compartida, la forma de invocacion es `python scripts/autorizar_release.py --candidate <CANDIDATO_EXTERNO> --private-key <CLAVE_PRIVADA_EN_CUSTODIA> --release-id <ID_ASIGNADO> --release-sequence <SECUENCIA_APROBADA> --t1b-evidence <ARCHIVO_EVIDENCIA_OWNER> --programdata-parent-evidence <ARCHIVO_EVIDENCIA_PADRE> --expires-at <FECHA_UTC_ISO8601_Z>`. El firmador calcula los dos SHA-256 desde los archivos regulares reales, rechaza evidencia dentro del repositorio/candidato y firma ambos IDs fijados mas sus hashes; no se aceptan hashes tecleados como sustituto de los archivos.
 
-`--solo-verificar` solo inspecciona archivos y comunica si el paquete sigue siendo
-candidato; no autoriza distribución. La compilación final exige autorización válida,
-copia el payload a TEMP y vuelve a verificar sus hashes. El instalador se compila
-desde esa copia exacta; no se reconstruyen los binarios firmados. El compilador
-rechaza `--solo-pruebas-vm` hasta cerrar T1-B/B4.
+## Instrucciones para administrador y operador
 
-No hay secciones `[Run]`, `[UninstallRun]` ni `[UninstallDelete]`. ProgramData se
-marca `uninsneveruninstall`. Los accesos directos de Inicio y escritorio apuntan
-directamente a `SistemaInventarios.exe` y pasan `--operador-sid`; no pasan
-`--inicializar`. En T1-A no se generan accesos directos instalables ni se permite
-el arranque congelado: launcher y settings exigen autorización válida y T1-B.
-`InitializeSetup` permanece bloqueado, incluso si se define la macro VM.
+**Ahora:** no ejecutar Setup ni conceder permisos manualmente a ProgramData. Los helpers de esta intervencion quedaron en TEMP, no en el payload: `PreparadorDatos.exe` SHA-256 `8d25ce351c4baf56fda4fa2781deb593c961810ce6b6685ee0c8e1d5f05beebb`; `PreparadorDatos_LAB_NO_ENTREGAR.exe` SHA-256 `32e953b7e20115b0d83600823521192598af1daa9c0f4591536059a8631835e9`. Reproducir con `venv/Scripts/python.exe scripts/compilar_preparador_datos.py --modo production --salida <DIR_NUEVO>` y `--modo laboratory --salida <OTRO_DIR_NUEVO>`. Despues preparar paquete de laboratorio aislado y validar el protocolo en VM desechable. Produccion sigue bloqueada por T1-A y evidencia real T1-B/padre ProgramData.
 
-Inno Setup no se descarga ni instala mediante este script. `--iscc RUTA` permite
-indicar un compilador ya instalado.
+**Despues de aprobar release y B4 en VM:** el administrador valida version, manifiesto, firma y hashes contra el canal aprobado; instala elevado solo si el Setup corresponde al paquete autorizado y la preparacion T1-B quedo verificada. No usa `icacls`, no usa un SID como prueba de identidad y no relaja ACL manualmente. El operador inicia sesion con cuenta estandar autorizada y abre el acceso directo sin elevacion. Ante error de identidad, permisos o persistencia, cierra la aplicacion y reporta el fallo sin recrear ni borrar datos.
 
-## WebView2: decision pendiente
+## Compilacion y validacion
 
-No se descarga ni incluye instalador de WebView2. El instalador registra si el
-Runtime por equipo aparece en HKLM32, pero no lo instala ni bloquea la instalacion.
-Si WebView2 falta o no puede abrirse, el launcher informa en espanol que abrira
-el navegador predeterminado y lo usa como respaldo.
+La ruta de produccion exige un paquete onedir inmutable y gate valido. `--solo-verificar` solo inspecciona; no autoriza ni inicia el EXE. `--solo-pruebas-vm` produce una variante NO ENTREGABLE y su Setup ejecutaria T1-B si se inicia; limitar su uso a VM desechable autorizada. Para compilar el instalador de laboratorio, primero prepare el paquete VM y luego ejecute `venv/Scripts/python.exe scripts/compilar_instalador.py --paquete <PAQUETE_VM> --solo-pruebas-vm --iscc "C:/Program Files (x86)/Inno Setup 7/ISCC.exe"`. Verifique que la salida informe el nombre `Instalador_Sistema_Inventarios_0.10.0_SOLO_PRUEBAS_VM_NO_ENTREGAR.exe` y conserve `SOLO_PRUEBAS_VM_NO_ENTREGAR`. En este entorno no se ejecuta ISCC ni Setup; no descargue ISCC mediante este proyecto.
 
-Opciones para equipos sin Runtime, pendientes de decision antes de distribucion:
-
-| Opcion | Ventajas | Desventajas |
-| --- | --- | --- |
-| Evergreen Bootstrapper en linea | Descarga el Runtime vigente y reduce el tamano inicial. | Requiere internet durante instalacion; la disponibilidad y el tiempo dependen de la red. |
-| Evergreen Standalone sin conexion | Se puede instalar en redes aisladas; se controla el artefacto y su verificacion. | Aumenta el paquete; requiere mantener version, procedencia, firma y hash, y decidir actualizaciones. |
-| Solo respaldo del navegador | No incorpora ni instala componentes compartidos; el launcher ya abre el navegador predeterminado. | La experiencia y descargas dependen del navegador y del perfil del usuario; requiere validar el flujo en B4. |
-
-No se eligio ni descargo ningun redistribuible. Para cualquier futura inclusion
-se requiere verificar procedencia oficial, firma Authenticode Microsoft, version,
-arquitectura y SHA-256. Si se elige distribuirlo, usar el paquete oficial
-Standalone x64 y registrar URL de origen/final, version, fecha y firma Microsoft;
-el hash por si solo no prueba procedencia. El Runtime compartido no se desinstala.
-
-La inspeccion no detecta secretos embebidos en binarios: el origen debe ser un
-onedir aprobado, construido sin datos reales. ISCC ausente produce salida 2 y no
-cuenta como compilacion; las pruebas estaticas no sustituyen compilar con Inno.
-Inno Setup no se descarga ni instala por este script. Verificar procedencia y
-firma antes de instalar ISCC. No hay icono comercial ni terminos legales
-aprobados para una version final.
-
-El instalador normal y la variante VM siguen bloqueados. El modo productivo no
-puede considerarse preparado por una DACL correcta: requiere que T1-B valide el
-procedimiento de propietario BA y que la autorización firmada coincida con el
-manifiesto y el ejecutable exactos.
-
-## Evidencia y pruebas
-
-El plan manual esta en `docs/FASE_10_B4_PLAN_PRUEBAS.md`. Capturas, logs y otros
-resultados de la VM se guardan fuera del repositorio.
+El plan de VM esta en `docs/FASE_10_B4_PLAN_PRUEBAS.md`. No declarar el instalador listo hasta ejecutar y documentar instalacion real en VM Windows 11 limpia, persistencia, respaldo/restauracion y desinstalacion conservando datos.

@@ -5,4 +5,9 @@ whitenoise>=6.6
 waitress>=3.0
 python-dotenv>=1.0
 
+# Portable Windows x64 database encryption and B2 credential wrapping.
+sqlcipher3==0.6.5; platform_system == "Windows" and platform_machine == "AMD64"
+cryptography>=46,<47
+argon2-cffi>=25,<26
+
 Pillow>=11.0

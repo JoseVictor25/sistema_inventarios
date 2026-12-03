@@ -1,5 +1,7 @@
 """Structural release-gate tests; no Windows ACLs or production keys are used."""
 from pathlib import Path
+import hashlib
+import json
 import os
 import stat
 import subprocess
@@ -17,6 +19,24 @@ if str(RAIZ) not in sys.path:
 from desktop import release_gate as gate
 from desktop import rutas
 from scripts import autorizar_release as release_signer
+
+
+def _add_fake_production_helper(package):
+    helper = Path(package) / gate.PREPARATION_HELPER_NAME
+    # Only a PE header fixture for gate structure tests; not runnable code.
+    data = bytearray(0x9A)
+    data[:2] = b"MZ"
+    data[0x3C:0x40] = (0x80).to_bytes(4, "little")
+    data[0x80:0x84] = b"PE\0\0"
+    data[0x84:0x86] = (0x8664).to_bytes(2, "little")
+    data[0x94:0x96] = (0xF0).to_bytes(2, "little")
+    data[0x98:0x9A] = (0x20B).to_bytes(2, "little")
+    helper.write_bytes(data)
+    metadata = {"schema": 1, "contract": "T1B-IPC-1", "mode": "production",
+                "filename": gate.PREPARATION_HELPER_NAME,
+                "sha256": gate._sha256(helper)}
+    (Path(package) / gate.PREPARATION_HELPER_BUILD_NAME).write_bytes(
+        gate.canonical_json(metadata) + b"\n")
 
 
 class ReleaseGateT1ATests(unittest.TestCase):
@@ -105,12 +125,21 @@ class ReleaseGateT1ATests(unittest.TestCase):
             package.mkdir()
             exe = package / "SistemaInventarios.exe"
             exe.write_bytes(b"fixture-not-executable")
+            _add_fake_production_helper(package)
             alias = root / "alias.exe"
             try:
                 os.link(exe, alias)
             except OSError as exc:
                 self.skipTest(f"El filesystem temporal no permite hardlinks: {exc}")
             with self.assertRaisesRegex(ValueError, "hardlinks"):
+                gate._manifest_payload(package)
+
+    def test_authorized_manifest_requires_the_t1b_helper(self):
+        with tempfile.TemporaryDirectory(prefix="inventarios_missing_helper_") as temp:
+            package = Path(temp) / "package"
+            package.mkdir()
+            (package / "SistemaInventarios.exe").write_bytes(b"fixture-not-executable")
+            with self.assertRaisesRegex(ValueError, "PreparadorDatos.exe"):
                 gate._manifest_payload(package)
 
     def test_manifest_rejects_symlink_or_directory_reparse_point(self):
@@ -134,6 +163,7 @@ class ReleaseGateT1ATests(unittest.TestCase):
             package = root / "package"
             package.mkdir()
             (package / "SistemaInventarios.exe").write_bytes(b"fixture-not-executable")
+            _add_fake_production_helper(package)
             alias = root / "package-alias"
             try:
                 os.symlink(package, alias, target_is_directory=True)
@@ -149,6 +179,7 @@ class ReleaseGateT1ATests(unittest.TestCase):
             package = root / "package"
             package.mkdir()
             (package / "SistemaInventarios.exe").write_bytes(b"fixture-not-executable")
+            _add_fake_production_helper(package)
             target = root / "junction-target"
             target.mkdir()
             junction = package / "real-junction"
@@ -216,6 +247,7 @@ class ReleaseGateT1ATests(unittest.TestCase):
             root = Path(temp)
             exe = root / "SistemaInventarios.exe"
             exe.write_bytes(b"fixture-not-executable")
+            _add_fake_production_helper(root)
             payload_before = exe.read_bytes()
             digest = gate.write_candidate_manifest(root)
             self.assertEqual(len(digest), 64)
@@ -255,9 +287,41 @@ class ReleaseGateT1ATests(unittest.TestCase):
                 RAIZ / "tampoco-se-debe-leer.pem",
                 release_id="release-test",
                 release_sequence=1,
-                t1b_evidence_sha256="0" * 64,
+                t1b_evidence_path=RAIZ / "no-se-debe-leer-t1b.json",
+                programdata_parent_evidence_path=RAIZ / "no-se-debe-leer-parent.json",
                 expires_at="2099-01-01T00:00:00Z",
             )
+
+    def test_authorization_schema_binds_programdata_parent_identity_and_evidence(self):
+        self.assertEqual(gate.MANIFEST_SCHEMA_VERSION, 1)
+        self.assertEqual(gate.AUTHORIZATION_SCHEMA_VERSION, 2)
+        self.assertIsNone(gate.PROGRAMDATA_PARENT_VALIDATION_ID)
+        self.assertIsNone(gate.OWNER_BA_VALIDATION_ID)
+        self.assertIn(b"ReleaseAuthorization-v2", gate.SIGNING_CONTEXT)
+        with tempfile.TemporaryDirectory(prefix="inventarios_gate_missing_parent_") as temp:
+            with self.assertRaises(gate.ReleaseGateError):
+                gate.verify_release_authorization(temp)
+
+    def test_signer_hashes_external_evidence_bytes_and_rejects_candidate_local_evidence(self):
+        with tempfile.TemporaryDirectory(prefix="release_evidence_") as temp:
+            root = Path(temp)
+            candidate = root / "candidate"
+            evidence_dir = root / "evidence"
+            candidate.mkdir()
+            evidence_dir.mkdir()
+            evidence = evidence_dir / "validation.bin"
+            evidence.write_bytes(b"evidence bytes for isolated unit test")
+            observed = release_signer._hash_evidencia(evidence, candidato=candidate)
+            self.assertEqual(observed, hashlib.sha256(evidence.read_bytes()).hexdigest())
+            evidence.write_bytes(b"changed evidence bytes")
+            self.assertNotEqual(
+                observed,
+                release_signer._hash_evidencia(evidence, candidato=candidate),
+            )
+            inside = candidate / "evidence.bin"
+            inside.write_bytes(b"not allowed as external evidence")
+            with self.assertRaisesRegex(ValueError, "fuera del repositorio y del candidato"):
+                release_signer._hash_evidencia(inside, candidato=candidate)
 
     def test_installed_route_rejects_arbitrary_argument_and_environment_override(self):
         with tempfile.TemporaryDirectory(prefix="inventarios_route_") as temp:
@@ -276,7 +340,9 @@ class ReleaseGateT1ATests(unittest.TestCase):
         self.assertIn("require_frozen_production", launcher)
         self.assertIn("require_installed_path_if_production", init)
         self.assertIn("require_frozen_production", settings)
-        self.assertIn("Result := False;\n  Exit;", setup.split("function InitializeSetup(): Boolean;")[1])
+        setup_initialize = setup.split("function InitializeSetup(): Boolean;")[1]
+        self.assertIn("Result := False;", setup_initialize)
+        self.assertNotIn("Result := True;", setup_initialize)
         self.assertIn("verify_release_authorization(paquete)", compiler)
         self.assertIn("--solo-pruebas-vm está bloqueado", compiler)
 

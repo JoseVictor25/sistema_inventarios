@@ -26,7 +26,8 @@ def main():
     from django.conf import settings
     from apps.core.respaldos import crear_copia, ErrorRespaldo
     try:
-        if settings.DATABASES['default']['ENGINE'] != 'django.db.backends.sqlite3':
+        if settings.DATABASES['default']['ENGINE'] not in (
+                'django.db.backends.sqlite3', 'desktop.sqlcipher_backend'):
             raise ErrorRespaldo('El respaldo disponible requiere SQLite.')
         resultado = crear_copia(settings.DATABASES['default']['NAME'],
             args.carpeta_destino or settings.BACKUP_DIR,

@@ -1,0 +1,32 @@
+﻿Sistema de inventarios - modo portable (Windows 11 x64, build 22000+)
+
+INICIO
+En un candidato academico integro, haz doble clic en SistemaInventarios.exe.
+El launcher verifica la identidad del paquete y selecciona el modo portable.
+Tambien puedes iniciarlo desde una terminal con --portatil. Conserva completa
+la carpeta creada por PyInstaller; los datos se guardan en la subcarpeta datos.
+
+La ventana de consola es necesaria para introducir la contrasena portable y,
+en el primer uso, mostrar la clave de recuperacion B2 y el codigo local para
+crear el primer usuario. Deja esa ventana abierta mientras usas la aplicacion.
+
+PRIMER USO
+1. Crea y confirma una contrasena portable de al menos 12 caracteres.
+2. Guarda la clave B2 que aparece una sola vez, separada del equipo y de esta
+   carpeta. No se puede recuperar si se pierde.
+3. Usa el codigo local que aparece en la consola en la pantalla de configuracion
+   inicial para crear el usuario Dueno y su contrasena.
+4. En futuros inicios, introduce la contrasena portable en la consola. Para
+   recuperar el perfil, pulsa R, introduce B2 y establece una nueva contrasena.
+
+La base db.sqlite3 y los respaldos usan SQLCipher 4. operador.json contiene
+envolturas autenticadas de la llave; .env solo marca el modo portable. El usuario
+de la aplicacion se autentica despues de desbloquear el perfil portable.
+
+Para trasladar el sistema, cierra la aplicacion y copia la carpeta completa,
+incluida datos. Se requieren Windows 11 x64 y una unidad local fija o extraible.
+No se admiten rutas UNC, unidades de red, symlinks, junctions ni reparse points.
+
+Este paquete academico no esta firmado y no es un release aprobado. El gate de
+produccion sigue activo; no uses --instalado ni presentes este candidato como
+producto autorizado para produccion.

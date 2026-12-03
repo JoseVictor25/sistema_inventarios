@@ -1,7 +1,6 @@
 """Restauración limitada a directorios temporales y copias SQLite de prueba."""
 from contextlib import closing
 import sqlite3
-import json
 import sys
 import tempfile
 from pathlib import Path
@@ -10,12 +9,17 @@ from unittest.mock import patch
 from django.test import SimpleTestCase, override_settings
 from apps.core import respaldos
 sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
+from desktop import acceso_seguro
 from desktop.bloqueo_instancia import bloqueo_instancia
 from desktop.restauracion import restaurar_con_bloqueo
 
 
 class RestauracionLauncherTests(SimpleTestCase):
     def setUp(self):
+        if acceso_seguro._es_windows():
+            portable = patch.object(acceso_seguro, '_PORTABLE_ACTIVO', True)
+            portable.start()
+            self.addCleanup(portable.stop)
         self.temp = tempfile.TemporaryDirectory(prefix='restauracion_test_')
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
@@ -71,35 +75,28 @@ class RestauracionLauncherTests(SimpleTestCase):
             self._restaurar(corrupta)
         self.assertEqual(self._valor(), 'actual')
 
-    def test_acepta_manifiesto_y_limpia_temporal_previo(self):
+    def test_acepta_manifiesto_y_preserva_temporales_ajenos(self):
         anterior = self.datos / 'db_restaurada_abc.sqlite3'
         anterior.write_bytes(b'resto')
-        Path(str(anterior) + '-wal').write_bytes(b'resto')
+        sidecar = Path(str(anterior) + '-wal')
+        sidecar.write_bytes(b'resto')
         resultado = self._restaurar(self.copia.with_suffix('.json'))
         self.assertEqual(self._valor(), 'respaldo')
-        self.assertFalse(list(self.datos.glob('db_restaurada_*.sqlite3*')))
+        self.assertEqual(anterior.read_bytes(), b'resto')
+        self.assertEqual(sidecar.read_bytes(), b'resto')
 
-    def test_restauracion_legacy_wal_con_auxiliares(self):
+    def test_restauracion_rechaza_wal_sin_respaldo_coherente(self):
         with closing(sqlite3.connect(self.copia)) as conexion:
             conexion.execute('PRAGMA journal_mode=WAL')
             conexion.execute("INSERT INTO usuarios_usuario VALUES (2, 'legacy WAL')")
             conexion.commit()
-        manifiesto = self.copia.with_suffix('.json')
-        datos = json.loads(manifiesto.read_text(encoding='utf-8'))
-        datos['tamano'] = self.copia.stat().st_size
-        datos['sha256'] = respaldos.hash_archivo(self.copia)
-        manifiesto.write_text(json.dumps(datos), encoding='utf-8')
-        # Sidecars válidos presentes durante la restauración, como en copias B4.
         with closing(sqlite3.connect(self.copia)) as conexion:
             conexion.execute('PRAGMA journal_mode=WAL')
             conexion.execute("INSERT INTO usuarios_usuario VALUES (3, 'legacy auxiliar')")
             conexion.commit()
-            datos['tamano'] = self.copia.stat().st_size
-            datos['sha256'] = respaldos.hash_archivo(self.copia)
-            manifiesto.write_text(json.dumps(datos), encoding='utf-8')
-            resultado = self._restaurar()
-        self.assertEqual(self._valor(), 'respaldo')
-        self.assertFalse(list(self.datos.glob('db_restaurada_*.sqlite3*')))
+            with self.assertRaises(respaldos.ErrorRespaldo):
+                self._restaurar()
+        self.assertEqual(self._valor(), 'actual')
 
     def test_manifiesto_sin_base_indica_archivo_necesario(self):
         manifiesto = self.root / 'ausente.json'
@@ -129,15 +126,18 @@ class RestauracionLauncherTests(SimpleTestCase):
         self.assertEqual(self._valor(), 'actual')
 
     def test_fallo_al_reemplazar_recupera_base_actual(self):
-        unlink_real = Path.unlink
+        from desktop import restauracion
+        borrar_real = restauracion._borrar_sidecars
         fallo = {'pendiente': True}
-        def borrar(ruta, *args, **kwargs):
-            if fallo['pendiente'] and str(ruta) == str(Path(str(self.db) + '-wal')):
+
+        def borrar(pin, nombre):
+            if fallo['pendiente']:
                 fallo['pendiente'] = False
-                raise OSError('fallo controlado después de reemplazar la base')
-            return unlink_real(ruta, *args, **kwargs)
-        with patch.object(Path, 'unlink', autospec=True, side_effect=lambda ruta, *args, **kwargs: borrar(ruta, *args, **kwargs)):
-            with self.assertRaisesRegex(respaldos.ErrorRespaldo, 'base anterior fue recuperada'):
+                raise OSError('fallo controlado después de publicar la base')
+            return borrar_real(pin, nombre)
+
+        with patch.object(restauracion, '_borrar_sidecars', side_effect=borrar):
+            with self.assertRaisesRegex(respaldos.ErrorRespaldo, 'se recuperó la base anterior'):
                 self._restaurar()
         self.assertEqual(self._valor(), 'actual')
 

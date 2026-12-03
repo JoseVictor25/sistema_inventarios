@@ -52,6 +52,52 @@ def normalizar(archivo):
         raise ValidationError('El archivo no contiene una imagen válida.') from None
 
 
+def _leer_qr(ruta):
+    from desktop import portable
+    if portable.modo_portable_activo():
+        from desktop import acceso_seguro, portable
+        with acceso_seguro.fijar_directorio(ruta.parent) as pin:
+            with pin.abrir_lectura(ruta.name, permitir_escritura=False) as archivo:
+                return portable.descifrar_archivo_sensible(archivo.read(8 * 1024 * 1024), purpose=b'qr')
+    return ruta.read_bytes()
+
+
+def _guardar_qr(ruta, datos):
+    from desktop import portable
+    if portable.modo_portable_activo():
+        from desktop import acceso_seguro, portable
+        contenido = portable.cifrar_archivo_sensible(datos, purpose=b'qr')
+        with acceso_seguro.fijar_directorio(ruta.parent) as pin:
+            pin.escribir_atomico(ruta.name, contenido, reemplazar=True)
+        return
+    nombre = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=ruta.parent, prefix='.qr_', delete=False) as f:
+            nombre = f.name
+            f.write(datos)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(nombre, ruta)
+    finally:
+        if nombre:
+            Path(nombre).unlink(missing_ok=True)
+
+
+def _eliminar_qr(ruta):
+    from desktop import portable
+    if portable.modo_portable_activo():
+        from desktop import acceso_seguro
+        with acceso_seguro.fijar_directorio(ruta.parent) as pin:
+            if not pin.existe(ruta.name):
+                return False
+            with pin.pin_lectura(ruta.name, permitir_escritura=False) as (_, identity):
+                pass
+            return pin.eliminar(ruta.name, identidad_esperada=identity)
+    existia = ruta.exists()
+    ruta.unlink(missing_ok=True)
+    return existia
+
+
 @permiso_requerido('gestionar_usuarios')
 @require_http_methods(['GET', 'POST'])
 def configurar(request):
@@ -60,26 +106,15 @@ def configurar(request):
         ruta = ruta_qr()
         if request.method == 'POST':
             if request.POST.get('accion') == 'eliminar':
-                existia = ruta.exists()
-                ruta.unlink(missing_ok=True)
+                existia = _eliminar_qr(ruta)
                 if existia:
                     messages.success(request, 'QR eliminado correctamente.')
                 else:
                     messages.info(request, 'No había un QR configurado.')
             elif request.POST.get('accion') == 'guardar' and 'imagen' in request.FILES:
                 datos = normalizar(request.FILES['imagen'])
-                nombre = None
-                try:
-                    with tempfile.NamedTemporaryFile(dir=ruta.parent, prefix='.qr_', delete=False) as f:
-                        nombre = f.name
-                        f.write(datos)
-                        f.flush()
-                        os.fsync(f.fileno())
-                    os.replace(nombre, ruta)
-                    messages.success(request, 'QR guardado correctamente.')
-                finally:
-                    if nombre:
-                        Path(nombre).unlink(missing_ok=True)
+                _guardar_qr(ruta, datos)
+                messages.success(request, 'QR guardado correctamente.')
             else:
                 raise ValidationError('Selecciona una imagen y una operación válida.')
             return redirect('core:qr_configurar')
@@ -99,7 +134,7 @@ def imagen(request):
     if not (tiene_permiso(request.user, 'vender') or tiene_permiso(request.user, 'gestionar_usuarios')):
         raise PermissionDenied
     try:
-        datos = ruta_qr().read_bytes()
+        datos = _leer_qr(ruta_qr())
     except (FileNotFoundError, ValidationError):
         raise Http404('No hay QR configurado.')
     respuesta = HttpResponse(datos, content_type='image/png')

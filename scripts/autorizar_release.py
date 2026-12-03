@@ -3,6 +3,7 @@ import argparse
 from datetime import datetime, timezone
 import base64
 import hashlib
+import stat
 from pathlib import Path
 import sys
 
@@ -21,12 +22,28 @@ def _esta_dentro(ruta, raiz):
         return False
 
 
+def _hash_evidencia(ruta, *, candidato):
+    evidencia = Path(ruta).absolute()
+    gate._reject_reparse_components(evidencia)
+    evidencia = evidencia.resolve(strict=True)
+    info = evidencia.lstat()
+    if (evidencia.is_symlink() or not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1):
+        raise ValueError("La evidencia debe ser un archivo regular independiente, no un enlace.")
+    if _esta_dentro(evidencia, RAIZ) or _esta_dentro(evidencia, candidato):
+        raise ValueError("La evidencia debe permanecer fuera del repositorio y del candidato.")
+    return gate._file_manifest_row(evidencia, evidencia.name)["sha256"]
+
+
 def autorizar(candidate, private_key_path, *, release_id, release_sequence,
-              t1b_evidence_sha256, expires_at):
+              t1b_evidence_path, programdata_parent_evidence_path,
+              expires_at):
     if gate.TRUSTED_RELEASE_PUBLIC_KEY_B64 is None or gate.TRUSTED_RELEASE_KEY_ID is None:
         raise gate.ReleaseGateError("No hay clave pública de release fijada; firma bloqueada.")
     if gate.OWNER_BA_VALIDATION_ID is None:
         raise gate.ReleaseGateError("T1-B no está validado; no se puede autorizar producción.")
+    if gate.PROGRAMDATA_PARENT_VALIDATION_ID is None:
+        raise gate.ReleaseGateError("El padre ProgramData no está validado; no se puede autorizar producción.")
 
     root = gate._validated_package_root(candidate)
     private_path = Path(private_key_path).resolve(strict=True)
@@ -37,9 +54,10 @@ def autorizar(candidate, private_key_path, *, release_id, release_sequence,
     if (not isinstance(release_id, str) or not release_id.strip()
             or type(release_sequence) is not int or release_sequence < 1):
         raise ValueError("Identificador y secuencia de release inválidos.")
-    if not gate._is_sha256_hex(t1b_evidence_sha256):
-        raise ValueError("La evidencia T1-B debe identificarse con SHA-256 hexadecimal.")
     manifest_path = root / gate.MANIFEST_NAME
+    t1b_evidence_sha256 = _hash_evidencia(t1b_evidence_path, candidato=root)
+    programdata_parent_evidence_sha256 = _hash_evidencia(
+        programdata_parent_evidence_path, candidato=root)
     current_manifest = gate._manifest_payload(root)
     manifest, raw_manifest = gate._load_json(manifest_path)
     if gate.canonical_json(manifest) != raw_manifest or manifest != current_manifest:
@@ -62,7 +80,7 @@ def autorizar(candidate, private_key_path, *, release_id, release_sequence,
     if expires <= now:
         raise ValueError("La autorización debe expirar en una fecha UTC futura.")
     payload = {
-        "schema_version": gate.SCHEMA_VERSION,
+        "schema_version": gate.AUTHORIZATION_SCHEMA_VERSION,
         "product_id": gate.PRODUCT_ID,
         "product_version": gate.PRODUCT_VERSION,
         "release_id": release_id,
@@ -75,6 +93,8 @@ def autorizar(candidate, private_key_path, *, release_id, release_sequence,
         "t1_b_approved": True,
         "t1_b_validation_id": gate.OWNER_BA_VALIDATION_ID,
         "t1_b_evidence_sha256": t1b_evidence_sha256,
+        "programdata_parent_validation_id": gate.PROGRAMDATA_PARENT_VALIDATION_ID,
+        "programdata_parent_evidence_sha256": programdata_parent_evidence_sha256,
         "artifact_manifest_sha256": hashlib.sha256(raw_manifest).hexdigest(),
         "executable_sha256": gate._sha256(root / "SistemaInventarios.exe"),
         "issued_at": now.isoformat().replace("+00:00", "Z"),
@@ -99,13 +119,15 @@ def main():
                         help="Clave privada PEM ubicada fuera del repositorio y del paquete.")
     parser.add_argument("--release-id", required=True)
     parser.add_argument("--release-sequence", required=True, type=int)
-    parser.add_argument("--t1b-evidence-sha256", required=True)
+    parser.add_argument("--t1b-evidence", required=True, type=Path)
+    parser.add_argument("--programdata-parent-evidence", required=True, type=Path)
     parser.add_argument("--expires-at", required=True, help="Fecha UTC ISO-8601 con Z.")
     args = parser.parse_args()
     try:
         result = autorizar(args.candidate, args.private_key, release_id=args.release_id,
                            release_sequence=args.release_sequence,
-                           t1b_evidence_sha256=args.t1b_evidence_sha256,
+                           t1b_evidence_path=args.t1b_evidence,
+                           programdata_parent_evidence_path=args.programdata_parent_evidence,
                            expires_at=args.expires_at)
     except Exception as exc:
         parser.exit(2, f"Autorización rechazada: {exc}\n")

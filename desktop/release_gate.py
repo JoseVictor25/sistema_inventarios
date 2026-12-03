@@ -19,8 +19,9 @@ POLICY_ID = "ntfs-data-acl-v1"
 POLICY_SHA256 = hashlib.sha256(
     b"SYSTEM:FA:OI,CI;BA:FA:OI,CI;OPERATOR:0x1301bf:OI,CI;D:P;exactly-3"
 ).hexdigest()
-VERIFIER_VERSION = 1
-SCHEMA_VERSION = 1
+VERIFIER_VERSION = 2
+MANIFEST_SCHEMA_VERSION = 1
+AUTHORIZATION_SCHEMA_VERSION = 2
 
 # Provisioned only by the separately reviewed release process. None is a
 # deliberate lock, not a development key or an example credential.
@@ -28,11 +29,14 @@ TRUSTED_RELEASE_PUBLIC_KEY_B64 = None
 TRUSTED_RELEASE_KEY_ID = None
 # Set only after T1-B/N1 approval and carried in the exact signed artifact.
 OWNER_BA_VALIDATION_ID = None
+PROGRAMDATA_PARENT_VALIDATION_ID = None
 
 MANIFEST_NAME = "release-manifest.json"
 AUTHORIZATION_NAME = "release-authorization.json"
 BUILD_IDENTITY_NAME = "release-build.json"
-SIGNING_CONTEXT = b"SistemaInventarios-ReleaseAuthorization-v1\0"
+PREPARATION_HELPER_NAME = "PreparadorDatos.exe"
+PREPARATION_HELPER_BUILD_NAME = "PreparadorDatos.build.json"
+SIGNING_CONTEXT = b"SistemaInventarios-ReleaseAuthorization-v2\0"
 
 
 class ReleaseGateError(RuntimeError):
@@ -145,15 +149,22 @@ def _is_reparse_stat(info):
 
 
 def _reject_reparse_components(path):
-    """Reject reparse points in existing path components without creating them."""
-    absolute = Path(os.path.abspath(os.path.normpath(str(path))))
+    """Valida la ruta léxica original; rechaza cada componente existente reparse."""
+    absolute = Path(path)
+    if not absolute.is_absolute():
+        absolute = Path.cwd() / absolute
+    if ".." in absolute.parts:
+        raise ReleaseGateError("La ruta contiene '..'; debe normalizarse antes de validarla.")
     prefix = Path(absolute.anchor)
     for component in absolute.parts[1:]:
         prefix = prefix / component
         try:
             info = os.lstat(prefix)
         except FileNotFoundError:
-            break
+            # No se puede inferir que componentes posteriores no existan: una
+            # ruta puede volver a entrar en una rama existente tras un elemento
+            # ausente (p. ej. con rutas especiales/UNC). Continúa inspeccionando.
+            continue
         except OSError as exc:
             raise ReleaseGateError(f"No se pudo clasificar el componente de ruta: {prefix}") from exc
         if _is_reparse_stat(info):
@@ -186,6 +197,23 @@ def _sha256(path):
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(block)
     return digest.hexdigest()
+
+
+def validate_preparation_helper_executable(path):
+    """Require a real x64 PE32+ image before considering helper bytes releasable."""
+    with Path(path).open("rb") as stream:
+        dos = stream.read(64)
+        if len(dos) != 64 or dos[:2] != b"MZ":
+            raise ValueError("PreparadorDatos no es un ejecutable PE.")
+        pe_offset = int.from_bytes(dos[0x3C:0x40], "little")
+        if pe_offset < 64 or pe_offset > 1024 * 1024:
+            raise ValueError("La cabecera PE de PreparadorDatos esta fuera de rango.")
+        stream.seek(pe_offset)
+        header = stream.read(26)
+    if (len(header) < 26 or header[:4] != b"PE\0\0"
+            or int.from_bytes(header[4:6], "little") != 0x8664
+            or int.from_bytes(header[24:26], "little") != 0x20B):
+        raise ValueError("PreparadorDatos debe ser un ejecutable PE32+ x64.")
 
 
 def _file_manifest_row(path, relative):
@@ -280,7 +308,23 @@ def _manifest_payload(root):
     rows.sort(key=lambda row: row["path"].casefold())
     if not any(row["path"].casefold() == "sistemainventarios.exe" for row in rows):
         raise ValueError("Falta SistemaInventarios.exe")
-    return {"schema_version": SCHEMA_VERSION, "files": rows}
+    if not any(row["path"].casefold() == PREPARATION_HELPER_NAME.casefold() for row in rows):
+        raise ValueError(f"Falta el helper T1-B requerido: {PREPARATION_HELPER_NAME}")
+    validate_preparation_helper_executable(root / PREPARATION_HELPER_NAME)
+    _validate_helper_build(root, "production")
+    return {"schema_version": MANIFEST_SCHEMA_VERSION, "files": rows}
+
+
+def _validate_helper_build(root, mode):
+    helper = Path(root) / PREPARATION_HELPER_NAME
+    metadata_path = Path(root) / PREPARATION_HELPER_BUILD_NAME
+    metadata, raw = _load_json(metadata_path)
+    expected = {"schema": 1, "contract": "T1B-IPC-1", "mode": mode,
+                "filename": PREPARATION_HELPER_NAME,
+                "sha256": _sha256(helper)}
+    if canonical_json(metadata) + b"\n" != raw or metadata != expected:
+        raise ValueError("La metadata de compilacion del helper no autentica modo, contrato o hash.")
+    return metadata
 
 
 def write_candidate_manifest(candidate):
@@ -296,10 +340,12 @@ def write_candidate_manifest(candidate):
     return hashlib.sha256(target.read_bytes()).hexdigest()
 
 
-def verify_release_authorization(package_root, *, now=None):
-    """Verify signed metadata and every payload file; fail closed by default."""
-    if not TRUSTED_RELEASE_PUBLIC_KEY_B64 or not OWNER_BA_VALIDATION_ID:
-        raise ReleaseGateError("Producción bloqueada: falta clave de release o validación T1-B del owner BA.")
+def _verify_release_authorization(package_root, *, now=None, verify_payload=True,
+                                 preparation_helper=None):
+    """Verify signed metadata and either all files or the isolated helper boundary."""
+    if (not TRUSTED_RELEASE_PUBLIC_KEY_B64 or not TRUSTED_RELEASE_KEY_ID
+            or not OWNER_BA_VALIDATION_ID or not PROGRAMDATA_PARENT_VALIDATION_ID):
+        raise ReleaseGateError("Produccion bloqueada: faltan clave/key ID o IDs de validacion T1-B y padre ProgramData.")
 
     root = _validated_package_root(package_root)
     manifest, manifest_raw = _load_json(root / MANIFEST_NAME)
@@ -308,7 +354,7 @@ def verify_release_authorization(package_root, *, now=None):
         raise ValueError("El manifiesto no usa la serialización canónica requerida")
     if (set(manifest) != {"schema_version", "files"}
             or type(manifest["schema_version"]) is not int
-            or manifest["schema_version"] != SCHEMA_VERSION):
+            or manifest["schema_version"] != MANIFEST_SCHEMA_VERSION):
         raise ValueError("Esquema de manifiesto incompatible")
     if not isinstance(manifest["files"], list):
         raise ValueError("Lista de archivos inválida")
@@ -322,6 +368,7 @@ def verify_release_authorization(package_root, *, now=None):
         "schema_version", "product_id", "product_version", "release_id", "release_sequence",
         "channel", "target", "policy_id", "policy_sha256", "verifier_version",
         "t1_b_approved", "t1_b_validation_id", "t1_b_evidence_sha256",
+        "programdata_parent_validation_id", "programdata_parent_evidence_sha256",
         "artifact_manifest_sha256", "executable_sha256", "issued_at", "not_before",
         "expires_at", "key_id", "algorithm",
     }
@@ -334,18 +381,23 @@ def verify_release_authorization(package_root, *, now=None):
         raise ValueError("Secuencia de release inválida")
     for field in ("product_id", "product_version", "release_id", "channel", "target",
                   "policy_id", "policy_sha256", "t1_b_validation_id",
-                  "t1_b_evidence_sha256", "artifact_manifest_sha256",
+                  "t1_b_evidence_sha256", "programdata_parent_validation_id",
+                  "programdata_parent_evidence_sha256", "artifact_manifest_sha256",
                   "executable_sha256", "issued_at", "not_before", "expires_at",
                   "key_id", "algorithm"):
         if not isinstance(payload[field], str):
             raise ValueError(f"Campo de texto inválido en autorización: {field}")
+    for field in ("release_id", "t1_b_validation_id", "programdata_parent_validation_id", "key_id"):
+        if not payload[field].strip():
+            raise ValueError(f"Empty authorization field: {field}")
     if not payload["release_id"].strip():
         raise ValueError("Identificador de release vacío")
     for field in ("policy_sha256", "t1_b_evidence_sha256",
+                  "programdata_parent_evidence_sha256",
                   "artifact_manifest_sha256", "executable_sha256"):
         if not _is_sha256_hex(payload[field]):
             raise ValueError(f"Hash SHA-256 inválido en autorización: {field}")
-    if (payload["schema_version"] != SCHEMA_VERSION
+    if (payload["schema_version"] != AUTHORIZATION_SCHEMA_VERSION
             or payload["product_id"] != PRODUCT_ID
             or payload["product_version"] != PRODUCT_VERSION
             or payload["channel"] != "production"
@@ -355,6 +407,7 @@ def verify_release_authorization(package_root, *, now=None):
             or payload["verifier_version"] != VERIFIER_VERSION
             or payload["t1_b_approved"] is not True
             or payload["t1_b_validation_id"] != OWNER_BA_VALIDATION_ID
+            or payload["programdata_parent_validation_id"] != PROGRAMDATA_PARENT_VALIDATION_ID
             or payload["key_id"] != TRUSTED_RELEASE_KEY_ID
             or payload["algorithm"] != "Ed25519"):
         raise ValueError("Autorización incompatible con producto, política o T1-B")
@@ -362,11 +415,46 @@ def verify_release_authorization(package_root, *, now=None):
     manifest_digest = hashlib.sha256(manifest_raw).hexdigest()
     if payload["artifact_manifest_sha256"] != manifest_digest:
         raise ValueError("La autorización no corresponde a este manifiesto")
-    exe = root / "SistemaInventarios.exe"
-    if payload["executable_sha256"] != _sha256(exe):
-        raise ValueError("La autorización no corresponde a este ejecutable")
+    if verify_payload:
+        exe = root / "SistemaInventarios.exe"
+        if payload["executable_sha256"] != _sha256(exe):
+            raise ValueError("La autorización no corresponde a este ejecutable")
 
-    _verify_file_rows(root, manifest["files"])
+    if verify_payload:
+        _verify_file_rows(root, manifest["files"])
+    else:
+        if preparation_helper is None:
+            raise ReleaseGateError("La verificacion parcial solo admite el helper T1-B explicito.")
+        _validate_file_rows(manifest["files"])
+        expected_names = {MANIFEST_NAME.casefold(), AUTHORIZATION_NAME.casefold(),
+                          PREPARATION_HELPER_NAME.casefold(),
+                          PREPARATION_HELPER_BUILD_NAME.casefold()}
+        try:
+            actual_names = {entry.name.casefold() for entry in os.scandir(root)}
+        except OSError as exc:
+            raise ValueError("No se pudo inspeccionar el paquete temporal del helper.") from exc
+        if actual_names != expected_names:
+            raise ValueError("El paquete temporal del helper contiene archivos ausentes o inesperados.")
+        by_name = {row["path"].casefold(): row for row in manifest["files"]}
+        helper_row = by_name.get(PREPARATION_HELPER_NAME.casefold())
+        build_row = by_name.get(PREPARATION_HELPER_BUILD_NAME.casefold())
+        exe_row = by_name.get("sistemainventarios.exe")
+        if helper_row is None or build_row is None or exe_row is None:
+            raise ValueError("El manifiesto firmado no contiene ejecutable y helper requeridos.")
+        helper_path = Path(preparation_helper)
+        observed = _file_manifest_row(helper_path, PREPARATION_HELPER_NAME)
+        if observed != helper_row:
+            raise ValueError("El helper extraido no coincide con la fila firmada del manifiesto.")
+        observed_build = _file_manifest_row(root / PREPARATION_HELPER_BUILD_NAME,
+                                            PREPARATION_HELPER_BUILD_NAME)
+        if observed_build != build_row:
+            raise ValueError("La metadata del helper no coincide con su fila firmada.")
+        if _validate_helper_build(root, "production") != {
+                "schema": 1, "contract": "T1B-IPC-1", "mode": "production",
+                "filename": PREPARATION_HELPER_NAME, "sha256": helper_row["sha256"]}:
+            raise ValueError("La variante del helper no es de produccion.")
+        if payload["executable_sha256"] != exe_row["sha256"]:
+            raise ValueError("El hash del ejecutable principal no coincide con el manifiesto firmado.")
     current = now or datetime.now(timezone.utc)
     if current.tzinfo is None:
         raise ValueError("El reloj de verificación debe incluir zona horaria")
@@ -383,7 +471,35 @@ def verify_release_authorization(package_root, *, now=None):
     return payload
 
 
+def verify_release_authorization(package_root, *, now=None):
+    """Verify signed metadata and every payload file; fail closed by default."""
+    return _verify_release_authorization(package_root, now=now)
+
+
+def verify_release_authorization_for_preparation(package_root, helper_path):
+    """Check signed release/evidence and the exact helper bytes extracted by Setup.
+
+    The helper runs before the application payload is installed, so it cannot
+    walk the full application tree. The signed canonical manifest covers that
+    tree; this narrow verifier checks the trusted signature, policy/evidence,
+    main executable hash declaration and this helper's actual hash. It accepts
+    only a temporary directory containing the helper and the two signed JSONs.
+    """
+    helper_path = Path(helper_path)
+    if helper_path.name.casefold() != PREPARATION_HELPER_NAME.casefold():
+        raise ReleaseGateError("El helper extraido tiene un nombre inesperado.")
+    return _verify_release_authorization(package_root, verify_payload=False,
+                                         preparation_helper=helper_path)
+
+
 def _verify_file_rows(root, rows):
+    _validate_file_rows(rows)
+    actual_rows = _manifest_payload(root)["files"]
+    if actual_rows != rows:
+        raise ValueError("El conjunto o contenido de archivos no coincide con el manifiesto")
+
+
+def _validate_file_rows(rows):
     seen = set()
     for row in rows:
         if set(row) != {"path", "size", "sha256"}:
@@ -399,9 +515,6 @@ def _verify_file_rows(root, rows):
         if folded in seen:
             raise ValueError("Ruta duplicada en manifiesto")
         seen.add(folded)
-    actual_rows = _manifest_payload(root)["files"]
-    if actual_rows != rows:
-        raise ValueError("El conjunto o contenido de archivos no coincide con el manifiesto")
 
 
 def require_frozen_production(package_root):
@@ -421,6 +534,11 @@ def require_installed_path_if_production(path):
     identity. Reparse points in the installed path are always rejected. These
     checks do not pin the directory against later replacement (TOCTOU).
     """
+    from . import acceso_seguro
+    if acceso_seguro.modo_portable_activo():
+        from .portable import validar_ruta_portable
+        validar_ruta_portable(path)
+        return
     from .rutas import PROGRAM_DATA_DIR
     candidate = Path(os.path.abspath(os.path.normpath(str(path))))
     expected = Path(os.path.abspath(os.path.normpath(str(PROGRAM_DATA_DIR))))

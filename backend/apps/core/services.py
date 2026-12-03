@@ -66,7 +66,8 @@ def crear_respaldo(usuario):
     """
     autorizar(usuario, 'respaldar')
     from .respaldos import ErrorRespaldo
-    if settings.DATABASES['default']['ENGINE'] != 'django.db.backends.sqlite3':
+    if settings.DATABASES['default']['ENGINE'] not in (
+            'django.db.backends.sqlite3', 'desktop.sqlcipher_backend'):
         raise ErrorRespaldo('El respaldo disponible requiere SQLite.')
     resultado = crear_copia(settings.DATABASES['default']['NAME'], settings.BACKUP_DIR, settings.BACKUP_CONSERVAR,
                       qr=settings.DATA_DIR / 'qr_bancario.png',

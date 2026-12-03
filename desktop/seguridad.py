@@ -21,16 +21,25 @@ SID_USERS = 'S-1-5-32-545'
 SID_AUTHENTICATED_USERS = 'S-1-5-11'
 SID_EVERYONE = 'S-1-1-0'
 
+# Constantes Win32 usadas por las consultas de identidad del token.
+TOKEN_QUERY = 0x0008
+TOKEN_USER_CLASS = 1
+TOKEN_ELEVATION_CLASS = 20
+ERROR_INSUFFICIENT_BUFFER = 122
+FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+
 
 def obtener_sid_actual():
     """Obtiene de forma fiable el SID del usuario del proceso actual en Windows.
 
     Utiliza llamadas nativas de Advapi32 y Kernel32 mediante ctypes.
-    En pruebas permite sobreescritura controlada mediante variable de entorno.
+    En pruebas permite sobreescritura controlada mediante variable de entorno,
+    deshabilitada siempre cuando sys.frozen es verdadero.
     """
-    simulado = os.environ.get('INVENTARIOS_OPERADOR_SID_SIMULADO')
-    if simulado:
-        return simulado
+    if not getattr(sys, 'frozen', False):
+        simulado = os.environ.get('INVENTARIOS_OPERADOR_SID_SIMULADO')
+        if simulado:
+            return simulado
 
     if os.name != 'nt':
         return 'S-1-5-21-SIMULADO-0000000000-0000000000-1000'
@@ -39,53 +48,158 @@ def obtener_sid_actual():
         import ctypes
         from ctypes import wintypes
 
-        kernel32 = ctypes.windll.kernel32
-        advapi32 = ctypes.windll.advapi32
+        # OpenProcessToken pertenece a Advapi32; Kernel32 solo aporta el
+        # proceso actual, el cierre del handle y LocalFree. Se usan WinDLL con
+        # use_last_error=True para que ctypes.get_last_error() sea fiable.
+        kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        advapi32 = ctypes.WinDLL('advapi32', use_last_error=True)
 
+        kernel32.GetCurrentProcess.argtypes = []
         kernel32.GetCurrentProcess.restype = wintypes.HANDLE
-        kernel32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
-        kernel32.OpenProcessToken.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+        kernel32.LocalFree.restype = ctypes.c_void_p
+
+        advapi32.OpenProcessToken.argtypes = [
+            wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)
+        ]
+        advapi32.OpenProcessToken.restype = wintypes.BOOL
+        advapi32.GetTokenInformation.argtypes = [
+            wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p,
+            wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)
+        ]
+        advapi32.GetTokenInformation.restype = wintypes.BOOL
+        advapi32.ConvertSidToStringSidW.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)
+        ]
+        advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
 
         token = wintypes.HANDLE()
-        proc = kernel32.GetCurrentProcess()
-        if not kernel32.OpenProcessToken(proc, 0x0008, ctypes.byref(token)):  # TOKEN_QUERY = 0x0008
-            raise RuntimeError(f'Error al abrir token de proceso: {ctypes.GetLastError()}')
+        ctypes.set_last_error(0)
+        if not advapi32.OpenProcessToken(
+                kernel32.GetCurrentProcess(), TOKEN_QUERY, ctypes.byref(token)):
+            raise RuntimeError(
+                f'Error al abrir token de proceso (WinError {ctypes.get_last_error()}).'
+            )
 
         try:
-            longitud = wintypes.DWORD()
-            TokenUser = 1
-            advapi32.GetTokenInformation(token, TokenUser, None, 0, ctypes.byref(longitud))
+            longitud = wintypes.DWORD(0)
+            ctypes.set_last_error(0)
+            # La primera consulta debe fallar con ERROR_INSUFFICIENT_BUFFER y
+            # dejar en longitud el tamaño exacto del TOKEN_USER.
+            advapi32.GetTokenInformation(
+                token, TOKEN_USER_CLASS, None, 0, ctypes.byref(longitud))
+            error = ctypes.get_last_error()
+            if error != ERROR_INSUFFICIENT_BUFFER or longitud.value == 0:
+                raise RuntimeError(
+                    'Error al consultar el tamaño de TokenUser '
+                    f'(WinError {error}, bytes {longitud.value}).'
+                )
+
             buffer = ctypes.create_string_buffer(longitud.value)
-            if not advapi32.GetTokenInformation(token, TokenUser, buffer, longitud.value, ctypes.byref(longitud)):
-                raise RuntimeError(f'Error al obtener información de token: {ctypes.GetLastError()}')
+            if not advapi32.GetTokenInformation(
+                    token, TOKEN_USER_CLASS, buffer, longitud.value,
+                    ctypes.byref(longitud)):
+                raise RuntimeError(
+                    'Error al obtener información de token '
+                    f'(WinError {ctypes.get_last_error()}).'
+                )
 
-            p_sid = ctypes.cast(buffer, ctypes.POINTER(ctypes.c_void_p)).contents
+            p_sid = ctypes.cast(buffer, ctypes.POINTER(ctypes.c_void_p))[0]
             p_cadena = wintypes.LPWSTR()
-            advapi32.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)]
-            advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
-
             if not advapi32.ConvertSidToStringSidW(p_sid, ctypes.byref(p_cadena)):
-                raise RuntimeError(f'Error al convertir SID a texto: {ctypes.GetLastError()}')
+                raise RuntimeError(
+                    f'Error al convertir SID a texto (WinError {ctypes.get_last_error()}).'
+                )
 
-            sid_str = p_cadena.value
-            kernel32.LocalFree(p_cadena)
+            try:
+                sid_str = p_cadena.value
+            finally:
+                if p_cadena:
+                    # LocalFree devuelve NULL al tener éxito y el handle si falla.
+                    residuo = kernel32.LocalFree(ctypes.cast(p_cadena, ctypes.c_void_p))
+                    if residuo:
+                        logger.warning(
+                            'LocalFree no liberó la cadena del SID (código %s).', residuo)
+
+            if not sid_str:
+                raise RuntimeError('La conversión del SID devolvió una cadena vacía.')
             return sid_str
         finally:
-            kernel32.CloseHandle(token)
+            if not kernel32.CloseHandle(token):
+                logger.warning(
+                    'CloseHandle falló al cerrar el token del proceso (WinError %s).',
+                    ctypes.get_last_error(),
+                )
     except Exception as exc:
         logger.error('No se pudo resolver el SID nativo: %s', exc)
         raise RuntimeError(f'Fallo al identificar la cuenta Windows del operador: {exc}') from exc
 
 
 def es_administrador():
-    """Comprueba si el proceso actual se ejecuta con privilegios elevados de Administrador."""
+    """Comprueba si el token real del proceso actual en Windows posee elevación o membresía administrativa activa."""
     if os.name != 'nt':
         return False
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    advapi32 = ctypes.WinDLL('advapi32', use_last_error=True)
+    shell32 = ctypes.WinDLL('shell32', use_last_error=True)
+
+    # OpenProcessToken se exporta desde Advapi32, no desde Kernel32.
+    kernel32.GetCurrentProcess.argtypes = []
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    advapi32.OpenProcessToken.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)
+    ]
+    advapi32.OpenProcessToken.restype = wintypes.BOOL
+    advapi32.GetTokenInformation.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p,
+        wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)
+    ]
+    advapi32.GetTokenInformation.restype = wintypes.BOOL
+    shell32.IsUserAnAdmin.argtypes = []
+    shell32.IsUserAnAdmin.restype = wintypes.BOOL
+
+    token = wintypes.HANDLE()
+    ctypes.set_last_error(0)
+    if not advapi32.OpenProcessToken(
+            kernel32.GetCurrentProcess(), TOKEN_QUERY, ctypes.byref(token)):
+        raise RuntimeError(
+            'No se pudo abrir el token del proceso para verificar elevación: '
+            f'WinError {ctypes.get_last_error()}'
+        )
+
     try:
-        import ctypes
-        return bool(ctypes.windll.shell32.IsUserAnAdmin())
-    except Exception:
-        return False
+        elevado = wintypes.DWORD(0)
+        retorno = wintypes.DWORD(0)
+        if not advapi32.GetTokenInformation(
+            token, TOKEN_ELEVATION_CLASS, ctypes.byref(elevado),
+            ctypes.sizeof(elevado), ctypes.byref(retorno)
+        ):
+            raise RuntimeError(
+                'No se pudo consultar TokenElevation del proceso: '
+                f'WinError {ctypes.get_last_error()}'
+            )
+        if retorno.value != ctypes.sizeof(elevado):
+            raise RuntimeError(
+                'TokenElevation devolvió un tamaño inesperado: '
+                f'{retorno.value} (esperado {ctypes.sizeof(elevado)}).'
+            )
+        if bool(elevado.value):
+            return True
+    finally:
+        if not kernel32.CloseHandle(token):
+            logger.warning(
+                'CloseHandle falló al cerrar el token de elevación (WinError %s).',
+                ctypes.get_last_error(),
+            )
+
+    return bool(shell32.IsUserAnAdmin())
 
 
 def identificar_sid_operador(parametro_sid=None, permitir_admin=False):
@@ -94,6 +208,9 @@ def identificar_sid_operador(parametro_sid=None, permitir_admin=False):
     Reglas:
     1. Si se proporciona parametro_sid (ej. vía /OPERATOR_SID o variable de entorno),
        se valida su formato S-1-... y se prioriza.
+       ADVERTENCIA: esta función devuelve el parámetro tal como fue recibido y NO
+       lo compara con el token del proceso. Para validar identidad efectiva en modo
+       instalado, utilice obtener_y_verificar_sid_operador().
     2. Si el proceso actual está ELEVADO como Administrador y NO se proporcionó
        parametro_sid:
        - Si permitir_admin es False, lanza ValueError para evitar que el instalador
@@ -106,15 +223,20 @@ def identificar_sid_operador(parametro_sid=None, permitir_admin=False):
             raise ValueError(f'El SID de operador proporcionado no es válido: {parametro_sid}')
         return parametro_sid
 
-    simulado = os.environ.get('INVENTARIOS_OPERADOR_SID_SIMULADO')
-    if simulado:
-        return simulado
+    if not getattr(sys, 'frozen', False):
+        simulado = os.environ.get('INVENTARIOS_OPERADOR_SID_SIMULADO')
+        if simulado:
+            return simulado
 
     sid_actual = obtener_sid_actual()
 
     # Si está elevado y no se indicó SID explícito
     if es_administrador() and not permitir_admin:
-        if not os.environ.get('INVENTARIOS_PERMITIR_ADMIN_COMO_OPERADOR'):
+        permitir_entorno = (
+            not getattr(sys, 'frozen', False)
+            and bool(os.environ.get('INVENTARIOS_PERMITIR_ADMIN_COMO_OPERADOR'))
+        )
+        if not permitir_entorno:
             raise ValueError(
                 'El proceso se ejecuta con privilegios elevados de Administrador sin indicar '
                 'un SID de operador explícito. Para evitar registrar una cuenta administrativa '
@@ -124,22 +246,112 @@ def identificar_sid_operador(parametro_sid=None, permitir_admin=False):
     return sid_actual
 
 
-def verificar_directorio_seguro(directorio_datos, sid_esperado=None):
+def obtener_y_verificar_sid_operador(parametro_sid=None):
+    """Obtiene el SID real del token del proceso y, si se proporcionó un parámetro, lo compara.
+
+    Esta función es el único punto de entrada seguro para identificar al operador
+    en modo instalado. Aplica las siguientes garantías:
+
+    1. Siempre obtiene el SID real mediante la API Win32 (obtener_sid_actual()).
+    2. Si se proporcionó parametro_sid (vía --operador-sid), valida su formato y
+       lo compara contra el SID real del token; si no coinciden, lanza PermissionError.
+    3. Rechaza cuentas administrativas elevadas salvo que esté explícitamente
+       permitido mediante INVENTARIOS_PERMITIR_ADMIN_COMO_OPERADOR.
+    4. Siempre devuelve el SID del token (nunca el del parámetro) como identidad
+       efectiva. El parámetro solo actúa como pista adicional de verificación.
+
+    Returns:
+        str: SID del token real del proceso (fuente fiable de identidad).
+
+    Raises:
+        ValueError: si parametro_sid tiene formato inválido.
+        PermissionError: si parametro_sid no coincide con el SID del token, o si
+            el proceso está elevado y no se permite admin como operador.
+        RuntimeError: si no se puede obtener el SID real del token.
+    """
+    # Paso 1: validar formato del parámetro antes de consultar el token
+    if parametro_sid is not None:
+        if not isinstance(parametro_sid, str) or not parametro_sid.startswith('S-1-'):
+            raise ValueError(f'El SID de operador proporcionado no es válido: {parametro_sid}')
+
+    # Paso 2: obtener SID real del token (fuente fiable)
+    sid_token = obtener_sid_actual()
+
+    # Paso 3: si se proporcionó parámetro, comparar contra el token
+    if parametro_sid is not None and sid_token != parametro_sid:
+        raise PermissionError(
+            f'El SID indicado por el acceso directo ({parametro_sid}) no coincide '
+            f'con el SID real del proceso ({sid_token}). '
+            'El argumento --operador-sid no puede suplantar la identidad del proceso activo. '
+            'Inicia sesión con la cuenta correcta.'
+        )
+
+    # Paso 4: rechazar cuentas administrativas elevadas
+    # En entorno congelado (sys.frozen), la variable de excepción no surte efecto.
+    permitir_admin_entorno = (
+        not getattr(sys, 'frozen', False)
+        and bool(os.environ.get('INVENTARIOS_PERMITIR_ADMIN_COMO_OPERADOR'))
+    )
+    if es_administrador() and not permitir_admin_entorno:
+        raise PermissionError(
+            'El proceso se ejecuta con privilegios elevados de Administrador. '
+            'La aplicación no debe ejecutarse como administrador elevado. '
+            'Cierra esta sesión e inicia con la cuenta del operador del negocio.'
+        )
+
+    # Devolver el SID del token, no el parámetro
+    return sid_token
+
+
+def verificar_directorio_seguro(directorio_datos, sid_esperado=None, permitir_ausente=False):
     """Comprueba que el directorio de datos no contenga configuraciones inseguras.
 
-    Verifica:
-    - Que no sea enlace simbólico ni unión de directorio (junction).
+    Verifica antes de resolver la ruta:
+    - Que ni la ruta ni sus componentes padres sean enlaces simbólicos, junctions
+      ni reparse points (FILE_ATTRIBUTE_REPARSE_POINT).
+    - Que exista como directorio real (en modo instalado una carpeta ausente
+      provoca PermissionError; solo se permite si permitir_ausente=True).
     - Que no conceda permisos a Everyone, Users o Authenticated Users.
     - Si existe operador.json, que coincida con sid_esperado (si se proporciona).
 
     Lanza PermissionError o ValueError si detecta condiciones inseguras.
     """
-    d = Path(directorio_datos).resolve()
-    if not d.exists():
-        return True
+    import stat as stat_module
 
-    if d.is_symlink() or (hasattr(d, 'is_junction') and d.is_junction()):
-        raise ValueError('Directorio inseguro: no se permiten enlaces simbólicos ni redirecciones.')
+    ruta_original = Path(directorio_datos)
+    componentes = [
+        parte for parte in reversed((ruta_original, *ruta_original.parents))
+        if parte != parte.parent
+    ]
+    if not componentes:
+        componentes = [ruta_original]
+
+    for parte in componentes:
+        try:
+            lst = parte.lstat()
+        except FileNotFoundError as exc:
+            if permitir_ausente and parte == ruta_original:
+                return True
+            raise PermissionError(
+                f'El directorio de datos no existe: {ruta_original}.'
+            ) from exc
+        except OSError as exc:
+            raise PermissionError(
+                f'No se puede inspeccionar el directorio de datos ({parte}): {exc}'
+            ) from exc
+
+        es_reparse = (
+            getattr(lst, 'st_reparse_tag', 0) != 0
+            or (getattr(lst, 'st_file_attributes', 0) & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            or parte.is_symlink()
+            or (hasattr(parte, 'is_junction') and parte.is_junction())
+        )
+        if es_reparse:
+            raise ValueError('Directorio inseguro: no se permiten enlaces simbólicos ni redirecciones.')
+        if not stat_module.S_ISDIR(lst.st_mode):
+            raise ValueError(f'La ruta de datos no es un directorio: {parte}.')
+
+    d = ruta_original.resolve()
 
     # Inspección de ACLs en Windows
     if os.name == 'nt':
@@ -184,9 +396,12 @@ def leer_registro_operador(directorio_datos):
         raise ValueError(f'Archivo de operador dañado o ilegible: {exc}') from exc
 
 
-def registrar_operador(directorio_datos, sid, cuenta=None, version='0.10.0'):
+def registrar_operador(directorio_datos, sid, cuenta=None, version='0.10.0', *,
+                       directorio_fijado=None):
     """Registra de manera atómica el operador autorizado de esta instalación.
 
+    ``directorio_fijado`` permite escribir ``operador.json`` mediante un handle
+    retenido (T1), sin volver a resolver el nombre absoluto del directorio.
     Lanza ValueError si el SID es inválido o si ya existe otro operador registrado.
     """
     from .release_gate import require_installed_path_if_production
@@ -195,13 +410,22 @@ def registrar_operador(directorio_datos, sid, cuenta=None, version='0.10.0'):
         raise ValueError('SID de operador inválido.')
 
     archivo = Path(directorio_datos) / 'operador.json'
-    if archivo.is_file():
+    existente = None
+    if directorio_fijado is not None:
+        if directorio_fijado.existe('operador.json'):
+            try:
+                with directorio_fijado.abrir_lectura('operador.json') as f:
+                    existente = json.load(f)
+            except Exception as exc:
+                raise ValueError(f'Archivo de operador dañado o ilegible: {exc}') from exc
+    elif archivo.is_file():
         existente = leer_registro_operador(directorio_datos)
-        if existente and existente.get('sid') != sid:
-            raise ValueError(
-                f"La instalación ya tiene asignado el operador {existente.get('sid')}. "
-                'Para transferir el acceso use el procedimiento controlado migrar_operador.'
-            )
+
+    if existente and existente.get('sid') != sid:
+        raise ValueError(
+            f"La instalación ya tiene asignado el operador {existente.get('sid')}. "
+            'Para transferir el acceso use el procedimiento controlado migrar_operador.'
+        )
 
     datos = {
         'sid': sid,
@@ -210,6 +434,11 @@ def registrar_operador(directorio_datos, sid, cuenta=None, version='0.10.0'):
         'fecha_registro': datetime.now(timezone.utc).isoformat(),
         'historial_migraciones': []
     }
+    if directorio_fijado is not None:
+        contenido = json.dumps(datos, indent=2).encode('utf-8')
+        directorio_fijado.escribir_atomico('operador.json', contenido, reemplazar=False)
+        return datos
+
     provisional = archivo.with_suffix('.tmp')
     with provisional.open('w', encoding='utf-8') as f:
         json.dump(datos, f, indent=2)

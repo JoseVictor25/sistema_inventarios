@@ -275,7 +275,7 @@ class RespaldosTests(SimpleTestCase):
         self.assertFalse(any((self.destino / (stem + s)).exists() for s in ('-wal', '-shm', '.partial', '.partial-wal', '.partial-shm')))
         self.assertEqual(ajeno.read_bytes(), b'no tocar')
 
-    def test_retencion_elimina_sidecars_del_respaldo(self):
+    def test_retencion_preserva_copia_con_sidecars_no_verificados(self):
         primero = self.crear()
         copia = self.destino / primero['archivo']
         ahora = datetime(2026, 2, 10, 12, tzinfo=timezone.utc)
@@ -283,16 +283,22 @@ class RespaldosTests(SimpleTestCase):
         self.crear()
         for sufijo in ('-wal', '-shm', '.partial-wal', '.partial-shm'):
             (self.destino / (copia.name + sufijo)).write_bytes(b'auxiliar')
-        # La copia antigua deja de ser retenida al aplicar una cobertura de un día.
+        # Los sidecars hacen que SQLite pueda validar una vista distinta al
+        # hash del archivo principal; retención no debe aceptar ni borrar esa copia.
         (copia.with_suffix('.json')).write_text(json.dumps(dict(json.loads(copia.with_suffix('.json').read_text()), fecha=(ahora - timedelta(days=4)).isoformat())))
         r._retener(self.destino, 1, self.origen, ahora=ahora)
-        self.assertFalse(copia.exists())
-        self.assertFalse(copia.with_suffix('.json').exists())
-        self.assertFalse(any((self.destino / (copia.name + s)).exists() for s in ('-wal', '-shm', '.partial-wal', '.partial-shm')))
+        self.assertTrue(copia.exists())
+        self.assertTrue(copia.with_suffix('.json').exists())
+        self.assertTrue(all((self.destino / (copia.name + s)).exists()
+                            for s in ('-wal', '-shm', '.partial-wal', '.partial-shm')))
+        with self.assertRaises(r.ErrorRespaldo):
+            r.verificar_copia(copia)
 
     def test_copia_externa_verificada_y_destino_no_disponible(self):
         externo = self.raiz / 'externo'
-        resultado = r.crear_copia(self.origen, self.destino, 2, directorio_externo=externo)
+        resultado = r.crear_copia(
+            self.origen, self.destino, 2,
+            directorio_externo=externo, crear_directorio_externo=True)
         copia_externa = externo / resultado['archivo']
         self.assertEqual(r.verificar_copia(copia_externa)['sha256'], resultado['sha256'])
         self.assertTrue(r.listar_copias(externo)[0]['verificado'])
